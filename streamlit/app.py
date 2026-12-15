@@ -16,7 +16,7 @@ from openai import OpenAI, BadRequestError, APIError, APITimeoutError
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 NEW_METRICS_FILE = os.path.join(SCRIPT_DIR, "accepted_new_metrics.json")
 EMBEDDING_CACHE_DIR = os.path.join(SCRIPT_DIR, ".kg_embedding_cache")
-EMBEDDING_CACHE_VERSION = 2
+EMBEDDING_CACHE_VERSION = 3
 EMBEDDING_MODEL = "text-embedding-3-small"
 
 #retrieval budget
@@ -47,7 +47,8 @@ CV_CACHE_DIR = os.path.join(SCRIPT_DIR, ".psi_ms_cv_cache")
 CV_CACHE_TTL = 24 * 3600
 CV_DOWNLOAD_TIMEOUT = 90
 CV_API_TIMEOUT = 20
-USER_AGENT = "psi-ms-qc-metric-proposal-analyzer/2.1"
+APP_VERSION = "3.2"
+USER_AGENT = f"psi-ms-qc-metric-proposal-analyzer/{APP_VERSION}"
 
 LOCAL_OBO_FALLBACK = os.path.join(SCRIPT_DIR, "psi-ms.obo")
 
@@ -63,6 +64,30 @@ QC_CATEGORY_ROOT_ID = "MS:4000007"
 
 QC_NON_METRIC_ID = "MS:4000080"
 QC_NON_METRIC_NAME = "QC non-metric term"
+QC_SINGLE_VALUE_ID = "MS:4000003"
+
+#psi-ms 4.2 tags every QC term with this subset and ships ~1900 chromatographic
+#column models under the 'columns' subset, which are noise for metric retrieval
+QC_SUBSET = "mzQC"
+COLUMN_MODEL_SUBSET = "columns"
+
+#since 4.2 the categories form two families: aspect categories under
+#'QC metric category' and subject-area categories under 'QC metric'
+ID_CATEGORY_NAMES = ("ID based metric", "ID free metric")
+RUN_SCOPE_CATEGORY_NAMES = ("single run based metric", "multiple runs based metric")
+SPECTRUM_SCOPE_CATEGORY_NAMES = (
+    "single spectrum based metric", "multiple spectra based metric",
+)
+
+#existing identifier columns, offered before a new identifier term is drafted
+PREFERRED_IDENTIFIER_COLUMNS = {
+    "MS:1004040": "targeted feature identifier",
+    "MS:4000238": "targeted compound name",
+    "MS:1000878": "external reference identifier",
+    "MS:1003063": "universal spectrum identifier",
+    "MS:1003169": "proforma peptidoform sequence",
+    "MS:1000767": "native spectrum identifier",
+}
 
 
 QC_NAMESPACE_MIN = 4000000
@@ -281,6 +306,7 @@ FALLBACK_CATEGORY_NAME_TO_ID = {
     "environment metric": "MS:4000024",
     "QC sample metric": "MS:4000073",
     "QC2 sample metric": "MS:4000076",
+    "imaging metric": "MS:4000227",
 }
 
 UNIT_ALIAS_TO_ID = {
@@ -290,7 +316,7 @@ UNIT_ALIAS_TO_ID = {
     "fraction": "UO:0000191",
     "dalton": "UO:0000221", "da": "UO:0000221",
     "percent": "UO:0000187", "%": "UO:0000187",
-    "intensity unit": "MS:1000043",
+    "intensity unit": "MS:1000043", "intensity": "MS:1000043",
     "pressure unit": "UO:0000109",
     "hertz": "UO:0000106", "hz": "UO:0000106",
     "electronvolt": "UO:0000266", "ev": "UO:0000266",
@@ -513,7 +539,7 @@ def _new_term_record():
         "is_obsolete": False, "replaced_by": None, "categories": [],
         "units": [], "xsd_value_type": None, "value_concepts": [],
         "columns": [], "optional_columns": [], "relations": [],
-        "order": None, "domain": None,
+        "order": None, "domain": None, "subsets": [],
     }
 
 
@@ -555,6 +581,8 @@ def parse_obo_text(text):
                     })
             elif line.startswith("xref: "):
                 term["xrefs"].append(line[6:].strip())
+            elif line.startswith("subset: "):
+                term["subsets"].append(line[8:].strip())
             elif line.startswith("is_a: "):
                 term["is_a"].append(line[6:].strip())
             elif line.startswith("is_obsolete:"):
@@ -638,6 +666,7 @@ def build_cv_index(raw_terms):
     if not vtype_name_to_id:
         vtype_name_to_id = dict(FALLBACK_VTYPE_NAME_TO_ID)
         vtype_id_to_name = {v: k for k, v in FALLBACK_VTYPE_NAME_TO_ID.items()}
+        vtype_direct_children = set(vtype_id_to_name)
 
     #anything under one of the four value types is a metric never a category
     metric_ids = set()
@@ -646,24 +675,49 @@ def build_cv_index(raw_terms):
         if parents & vtype_direct_children:
             metric_ids.add(t["id"])
 
-    category_ids = set(_descendants_of(children, QC_CATEGORY_ROOT_ID))
-    category_ids |= _descendants_of(
+    structural_ids = {QC_ROOT_ID, QC_METRIC_ID, QC_VALUE_TYPE_ROOT_ID,
+                      QC_CATEGORY_ROOT_ID, QC_NON_METRIC_ID}
+    structural_ids |= vtype_direct_children
+
+    #aspect categories: how the metric is computed (ID based/free, run and
+    #spectrum scope, quantification, QC sample)
+    aspect_ids = set(_descendants_of(children, QC_CATEGORY_ROOT_ID))
+    #subject-area categories: what the metric is about (MS1, MS2, retention
+    #time, chromatogram, imaging ...), is_a QC metric since psi-ms 4.2
+    subject_ids = set(_descendants_of(
         children, QC_METRIC_ID, stop_at={QC_VALUE_TYPE_ROOT_ID}
-    )
+    ))
+    aspect_ids -= metric_ids | structural_ids
+    subject_ids -= metric_ids | structural_ids
+    category_ids = aspect_ids | subject_ids
     for t in raw_terms:
         for cat in t.get("categories", []):
             cid = cat.split(" ! ")[0].strip()
             if cid in id_to_name:
                 category_ids.add(cid)
-    category_ids -= vtype_direct_children
-    category_ids -= metric_ids
-    category_ids -= {QC_ROOT_ID, QC_METRIC_ID, QC_VALUE_TYPE_ROOT_ID,
-                     QC_CATEGORY_ROOT_ID}
+    category_ids -= metric_ids | structural_ids
+    category_family = {}
+    for cid in category_ids:
+        if cid in aspect_ids:
+            category_family[cid] = "aspect"
+        elif cid in subject_ids:
+            category_family[cid] = "subject"
+        else:
+            category_family[cid] = "other"
     category_name_to_id = {
         id_to_name[c]: c for c in sorted(category_ids) if c in id_to_name
     }
     if not category_name_to_id:
         category_name_to_id = dict(FALLBACK_CATEGORY_NAME_TO_ID)
+        category_family = {
+            cid: ("subject" if name in (
+                "retention time metric", "chromatogram metric", "XIC metric",
+                "MS metric", "ion source metric", "MS1 metric", "MS2 metric",
+                "sample preparation metric", "environment metric",
+                "imaging metric",
+            ) else "aspect")
+            for name, cid in category_name_to_id.items()
+        }
     if len(category_name_to_id) > 80:
         #tripwire: if this fires the category anchors in the CV have moved
         logger.warning(
@@ -676,9 +730,9 @@ def build_cv_index(raw_terms):
         for u in t.get("units", []):
             parts = u.split(" ! ", 1)
             uid = parts[0].strip()
-            uname = (
-                parts[1].strip() if len(parts) == 2
-                else id_to_name.get(uid, uid)
+            #the '! label' comment in the CV can be stale, the term's own name wins
+            uname = id_to_name.get(uid) or (
+                parts[1].strip() if len(parts) == 2 else uid
             )
             unit_id_to_name.setdefault(uid, uname)
     for uid, uname in EXTRA_UNIT_NAMES.items():
@@ -706,7 +760,9 @@ def build_cv_index(raw_terms):
         for vc in t.get("value_concepts", []):
             parts = vc.split(" ! ", 1)
             cid = parts[0].strip()
-            cname = parts[1].strip() if len(parts) == 2 else cid
+            cname = id_to_name.get(cid) or (
+                parts[1].strip() if len(parts) == 2 else cid
+            )
             concept_id_to_name.setdefault(cid, cname)
 
     #candidate columns: anything already used as one, plus any term carrying a
@@ -718,9 +774,8 @@ def build_cv_index(raw_terms):
         for col in t.get("columns", []) + t.get("optional_columns", []):
             parts = col.split(" ! ", 1)
             cid = parts[0].strip()
-            cname = (
-                parts[1].strip() if len(parts) == 2
-                else id_to_name.get(cid, cid)
+            cname = id_to_name.get(cid) or (
+                parts[1].strip() if len(parts) == 2 else cid
             )
             #the CV uses NCIT plus OBI accessions as columns which psi-ms.obo
             #never defines, so resolve_column looks here first or a legal
@@ -740,50 +795,152 @@ def build_cv_index(raw_terms):
             column_id_to_name.setdefault(cid, id_to_name[cid])
             used_column_id_to_name.setdefault(cid, id_to_name[cid])
 
+    for cid, cname in PREFERRED_IDENTIFIER_COLUMNS.items():
+        if cid in id_to_name:
+            column_id_to_name.setdefault(cid, id_to_name[cid])
+            used_column_id_to_name.setdefault(cid, id_to_name[cid])
+
     name_to_id_lower = {}
     for tid, tname in id_to_name.items():
         name_to_id_lower.setdefault(tname.lower(), tid)
 
+    #exact synonyms resolve too: 'TARGETED FEATURE ID' is MS:1004040
+    exact_synonym_to_id = {}
+    for t in raw_terms:
+        if t.get("is_obsolete"):
+            continue
+        for syn in t.get("synonyms", []):
+            if isinstance(syn, dict) and syn.get("rest", "").startswith("EXACT"):
+                exact_synonym_to_id.setdefault(syn["name"].lower(), t["id"])
+
     non_metric_parent_id = name_to_id_lower.get(
         QC_NON_METRIC_NAME.lower(), QC_NON_METRIC_ID
     )
+    non_metric_ids = set(_descendants_of(children, QC_NON_METRIC_ID))
+
+    column_model_ids = {
+        t["id"] for t in raw_terms if COLUMN_MODEL_SUBSET in t.get("subsets", [])
+    }
+
+    #single value terms that only exist to type a table column (CV of
+    #concentration, normalized slope ...) carry no category of their own
+    used_as_column = set(used_column_id_to_name)
+    column_metric_ids = {
+        mid for mid in metric_ids
+        if mid in used_as_column and not id_to_term[mid].get("categories")
+    }
+
+    term_kind = {}
+    for tid in id_to_name:
+        if tid in structural_ids:
+            term_kind[tid] = "structural"
+        elif tid in column_metric_ids:
+            term_kind[tid] = "column_metric"
+        elif tid in metric_ids:
+            term_kind[tid] = "metric"
+        elif tid in category_ids:
+            term_kind[tid] = "category"
+        elif tid in non_metric_ids:
+            term_kind[tid] = "non_metric"
+        elif tid in column_model_ids:
+            term_kind[tid] = "column_model"
+        else:
+            term_kind[tid] = "base"
+
+    catalogue_ids = sorted(
+        (mid for mid in metric_ids if not id_to_term[mid].get("is_obsolete")),
+        key=lambda x: (_numeric_ms_id(x) is None, x),
+    )
+
+    qc_subset, qc_subset_count, qc_term_count = detect_qc_subset(raw_terms)
 
     return {
+        "qc_subset": qc_subset,
+        "qc_subset_count": qc_subset_count,
+        "qc_term_count": qc_term_count,
         "id_to_name": id_to_name,
         "id_to_term": id_to_term,
         "name_to_id_lower": name_to_id_lower,
+        "exact_synonym_to_id": exact_synonym_to_id,
         "vtype_name_to_id": vtype_name_to_id,
         "vtype_id_to_name": vtype_id_to_name,
         "category_name_to_id": category_name_to_id,
+        "category_family": category_family,
         "unit_name_to_id": unit_name_to_id,
         "unit_id_to_name": unit_id_to_name,
         "concept_id_to_name": concept_id_to_name,
         "column_id_to_name": column_id_to_name,
         "used_column_id_to_name": used_column_id_to_name,
         "metric_ids": metric_ids,
+        "column_metric_ids": column_metric_ids,
+        "structural_ids": structural_ids,
+        "column_model_ids": column_model_ids,
+        "term_kind": term_kind,
+        "catalogue_ids": catalogue_ids,
         "non_metric_parent_id": non_metric_parent_id,
         "non_metric_parent_name": id_to_name.get(
             non_metric_parent_id, QC_NON_METRIC_NAME
         ),
+        "single_value_id": vtype_name_to_id.get("single value", QC_SINGLE_VALUE_ID),
         "existing_names_lower": {
             t["name"].lower() for t in raw_terms if not t.get("is_obsolete")
         },
     }
 
 
+def detect_qc_subset(raw_terms):
+    """read the subset the CV puts on its QC terms (mzQC in psi-ms 4.2) instead
+    of assuming it. returns (subset or None, terms carrying it, QC terms)"""
+    counts = {}
+    qc_terms = [t for t in raw_terms if _is_in_qc_namespace(t["id"])]
+    for t in qc_terms:
+        for sub in t.get("subsets", []):
+            counts[sub] = counts.get(sub, 0) + 1
+    if not counts:
+        return None, 0, len(qc_terms)
+    best = max(counts, key=counts.get)
+    return best, counts[best], len(qc_terms)
+
+
+def is_overlap_eligible(cv_index, term_id):
+    """only a real metric can be a duplicate or a high overlap"""
+    return cv_index["term_kind"].get(term_id) in ("metric", "column_metric")
+
+
+REF_ID_RE = re.compile(r"^([A-Za-z]+:[A-Za-z0-9_]+)(?:\s*!\s*(.*))?$")
+
+
+def _split_ref(ref):
+    """accept {'id','name'}, 'ID ! name', a bare 'ID' or a bare name"""
+    if isinstance(ref, dict):
+        return (ref.get("id") or "").strip(), (ref.get("name") or "").strip()
+    text = str(ref or "").strip()
+    m = REF_ID_RE.match(text)
+    if m and not text.lower().startswith(("m/z", "s/n")):
+        return m.group(1), (m.group(2) or "").strip()
+    return "", text
+
+
 def resolve_unit(cv_index, unit_name):
     """resolve a unit name or accession to (id, canonical CV name)"""
     if not unit_name:
         return None, None
-    raw = str(unit_name).strip()
-    if raw in cv_index["unit_id_to_name"]:
-        return raw, cv_index["unit_id_to_name"][raw]
+    ref_id, ref_name = _split_ref(unit_name)
+    if ref_id in cv_index["unit_id_to_name"]:
+        return ref_id, cv_index["unit_id_to_name"][ref_id]
+    raw = ref_name or ref_id
+    if not raw:
+        return None, None
     lower = raw.lower()
     uid = cv_index["unit_name_to_id"].get(lower)
     if not uid and lower.endswith("s") and len(lower) > 2:
         uid = cv_index["unit_name_to_id"].get(lower[:-1])
     if not uid:
-        uid = cv_index["name_to_id_lower"].get(lower)
+        #only a UO term may be picked up by name, 'intensity' must not
+        #resolve to a psi-ms attribute and be emitted as a unit
+        cand = cv_index["name_to_id_lower"].get(lower)
+        if cand and cand.startswith("UO:"):
+            uid = cand
     if not uid:
         return None, None
     canonical = (
@@ -798,22 +955,18 @@ def resolve_unit(cv_index, unit_name):
 def resolve_category(cv_index, cat_name):
     if not cat_name:
         return None, None
-    raw = str(cat_name).strip()
+    ref_id, ref_name = _split_ref(cat_name)
     by_id = {v: k for k, v in cv_index["category_name_to_id"].items()}
-    if raw in by_id:
-        return raw, by_id[raw]
+    if ref_id in by_id:
+        return ref_id, by_id[ref_id]
     for name, cid in cv_index["category_name_to_id"].items():
-        if name.lower() == raw.lower():
+        if ref_name and name.lower() == ref_name.lower():
             return cid, name
     return None, None
 
 
 def resolve_value_concept(cv_index, ref):
-    if isinstance(ref, dict):
-        candidate_id = (ref.get("id") or "").strip()
-        candidate_name = (ref.get("name") or "").strip()
-    else:
-        candidate_id, candidate_name = "", str(ref or "").strip()
+    candidate_id, candidate_name = _split_ref(ref)
     concepts = cv_index["concept_id_to_name"]
     if candidate_id and candidate_id in concepts:
         return candidate_id, concepts[candidate_id]
@@ -845,11 +998,7 @@ def column_units(cv_index, column_id):
 
 def resolve_column(cv_index, ref):
     """resolve a table column term. the harvested column set is checked 1st bc the CV uses accessions from other ontologies as columns"""
-    if isinstance(ref, dict):
-        candidate_id = (ref.get("id") or "").strip()
-        candidate_name = (ref.get("name") or "").strip()
-    else:
-        candidate_id, candidate_name = "", str(ref or "").strip()
+    candidate_id, candidate_name = _split_ref(ref)
     cols = cv_index["column_id_to_name"]
     if candidate_id and candidate_id in cols:
         return candidate_id, cols[candidate_id]
@@ -857,19 +1006,26 @@ def resolve_column(cv_index, ref):
         for cid, cname in cols.items():
             if cname.lower() == candidate_name.lower():
                 return cid, cname
-    return resolve_cv_term(cv_index, ref)
+    cid, cname = resolve_cv_term(cv_index, ref)
+    #a category, a value type or a chromatographic column model is never a
+    #table column
+    if cid and cv_index["term_kind"].get(cid) in (
+        "structural", "category", "column_model"
+    ):
+        return None, None
+    return cid, cname
 
 
 def resolve_cv_term(cv_index, ref):
-    if isinstance(ref, dict):
-        candidate_id = (ref.get("id") or "").strip()
-        candidate_name = (ref.get("name") or "").strip()
-    else:
-        candidate_id, candidate_name = "", str(ref or "").strip()
+    candidate_id, candidate_name = _split_ref(ref)
     if candidate_id and candidate_id in cv_index["id_to_name"]:
         return candidate_id, cv_index["id_to_name"][candidate_id]
     if candidate_name:
-        tid = cv_index["name_to_id_lower"].get(candidate_name.lower())
+        key = candidate_name.lower()
+        tid = (
+            cv_index["name_to_id_lower"].get(key)
+            or cv_index["exact_synonym_to_id"].get(key)
+        )
         if tid:
             return tid, cv_index["id_to_name"][tid]
     return None, None
@@ -950,6 +1106,13 @@ def _term_embedding_text(term):
     part_ofs = [p.split(" ! ")[-1] for p in term.get("part_of", [])]
     if part_ofs:
         parts.append("Part-of: " + ", ".join(part_ofs))
+    units = [u.split(" ! ")[-1] for u in term.get("units", [])]
+    if units:
+        parts.append("Units: " + ", ".join(units))
+    cols = [c.split(" ! ")[-1]
+            for c in term.get("columns", []) + term.get("optional_columns", [])]
+    if cols:
+        parts.append("Columns: " + ", ".join(cols))
     return ". ".join(parts)
 
 
@@ -1057,7 +1220,7 @@ def embed_query(query_text, api_key):
 def retrieve_relevant_terms(
     query_name, query_desc, raw_terms, G, term_ids,
     embedding_matrix, api_key, embed_quota=EMBED_QUOTA,
-    graph_quota=GRAPH_QUOTA, hops=GRAPH_HOP_LIMIT,
+    graph_quota=GRAPH_QUOTA, hops=GRAPH_HOP_LIMIT, skip_ids=(),
 ):
     query_text = f"{query_name}. {query_desc}"
     q_emb = embed_query(query_text, api_key)
@@ -1068,12 +1231,21 @@ def retrieve_relevant_terms(
     sims = np.nan_to_num(sims, nan=-1.0, posinf=-1.0, neginf=-1.0)
     id_to_sim = {term_ids[i]: float(sims[i]) for i in range(len(term_ids))}
 
-    top_indices = np.argsort(sims)[::-1][:embed_quota]
-    seed_ids = [term_ids[i] for i in top_indices]
+    #value types, roots and categories are already in the prompt as allow
+    #lists, spending retrieval slots on them pushes real candidates out
+    skip = set(skip_ids)
+    seed_ids = []
+    for i in np.argsort(sims)[::-1]:
+        tid = term_ids[i]
+        if tid in skip:
+            continue
+        seed_ids.append(tid)
+        if len(seed_ids) >= embed_quota:
+            break
 
     neighbor_dist = get_graph_neighbors(G, set(seed_ids), hops=hops) if G else {}
     neighbors = sorted(
-        (n for n in neighbor_dist if n not in set(seed_ids)),
+        (n for n in neighbor_dist if n not in set(seed_ids) and n not in skip),
         key=lambda n: (neighbor_dist[n], -id_to_sim.get(n, -1.0)),
     )[:graph_quota]
 
@@ -1112,6 +1284,9 @@ def extract_id_name(ref_str):
 
 def _is_qc_metric_term(term_display):
     """determine whether a display term is a QC metric vs base MS term"""
+    kind = term_display.get("kind")
+    if kind:
+        return kind in ("metric", "column_metric")
     if term_display.get("value_type"):
         return True
     if _is_in_qc_namespace(term_display.get("id", "")):
@@ -1127,16 +1302,28 @@ def _is_qc_metric_term(term_display):
 
 
 def term_to_display_dict(term, cv_index):
+    names = cv_index.get("id_to_name", {})
+
+    def nm(ref):
+        return names.get(extract_id(ref)) or extract_name(ref)
+
+    def idnm(ref):
+        tid = extract_id(ref)
+        return {"id": tid, "name": names.get(tid) or extract_name(ref)}
+
     vtype = derive_value_type_from_is_a(term, cv_index)
-    cats = [extract_name(c) for c in term.get("categories", [])]
-    units = [extract_name(u) for u in term.get("units", [])]
-    concepts = [extract_name(v) for v in term.get("value_concepts", [])]
-    relations = [extract_id_name(r) for r in term.get("relations", [])]
-    columns = [extract_name(c) for c in term.get("columns", [])]
-    opt_columns = [extract_name(c) for c in term.get("optional_columns", [])]
-    parents = [extract_id_name(p) for p in term.get("is_a", [])]
-    part_ofs = [extract_id_name(p) for p in term.get("part_of", [])]
+    cats = [nm(c) for c in term.get("categories", [])]
+    units = [nm(u) for u in term.get("units", [])]
+    concepts = [nm(v) for v in term.get("value_concepts", [])]
+    relations = [idnm(r) for r in term.get("relations", [])]
+    columns = [idnm(c) for c in term.get("columns", [])]
+    opt_columns = [idnm(c) for c in term.get("optional_columns", [])]
+    parents = [idnm(p) for p in term.get("is_a", [])]
+    part_ofs = [idnm(p) for p in term.get("part_of", [])]
     d = {"id": term["id"], "name": term["name"], "def": term.get("def")}
+    kind = cv_index.get("term_kind", {}).get(term["id"])
+    if kind:
+        d["kind"] = kind
     if term.get("comment"):
         d["comment"] = term["comment"]
     if term.get("synonyms"):
@@ -1187,12 +1374,13 @@ def max_overlap_level(overlap_results):
 
 def compute_verdict_flags(result):
     """single source of truth for the verdict booleans, used by the render layer as well as the branch that persists accepted metrics"""
+    #the verdict follows the post-processed overlap levels only, the model's
+    #own is_new flag can disagree with its overlap list
     top_level = max_overlap_level(result.get("overlap_results", []))
     is_duplicate = top_level == "duplicate"
     is_high = top_level == "high"
     is_new_metric = (
         not result.get("needs_more_detail")
-        and bool(result.get("is_new"))
         and top_level not in ("duplicate", "high")
     )
     return top_level, is_duplicate, is_high, is_new_metric
@@ -1352,9 +1540,13 @@ def resolve_term_parts(result, cv_index):
         xsd = (nc.get("xsd_type") or "").strip()
         if xsd not in ALLOWED_XSD_TYPES:
             xsd = "xsd:float"
+        role = new_column_role(nc, xsd, uid)
+        if role == "identifier":
+            xsd = "xsd:string"
+            uid, uname = None, None
         #a statistical column (R2, slope, intercept, CV, mean) carries the STATO/NCIT concept it represents, like the metric itself
         ccid, ccname = (None, None)
-        if nc.get("value_concept"):
+        if nc.get("value_concept") and role == "value":
             ccid, ccname = resolve_value_concept(
                 cv_index, nc.get("value_concept")
             )
@@ -1364,6 +1556,8 @@ def resolve_term_parts(result, cv_index):
             "placeholder_id": NEW_COLUMN_PLACEHOLDER_TEMPLATE.format(n=i),
             "name": cname,
             "def": _clean_def_text(nc.get("def")),
+            "comment": _sanitize_cv_text(nc.get("comment")),
+            "role": role,
             "xsd_type": xsd,
             "unit_id": uid,
             "unit_name": uname,
@@ -1427,39 +1621,70 @@ def resolve_term_parts(result, cv_index):
     }
 
 
-def generate_obo_block(result, cv_index):
-    """generate a new OBO [Term] block. every accession in it is resolved against the downloaded CV so the block can be pasted into a term request without hand checking the numbers"""
-    p = resolve_term_parts(result, cv_index)
+VALUE_TYPE_COMMENT = " ! The allowed value-type for this CV term"
+
+NUMERIC_XSD_TYPES = {
+    "xsd:float", "xsd:double", "xsd:int", "xsd:integer",
+    "xsd:nonNegativeInteger", "xsd:positiveInteger",
+}
+
+
+def new_column_role(nc, xsd, unit_id):
+    """identifier columns name the row, value columns carry a measured quantity.
+    since psi-ms 4.2 the two are modelled differently: a value column is a
+    single value term with its own unit, an identifier is a QC non-metric term"""
+    role = str(nc.get("role") or "").strip().lower()
+    if role in ("identifier", "label", "id"):
+        return "identifier"
+    if role in ("value", "quantity", "measurement"):
+        return "value"
+    if unit_id or xsd in NUMERIC_XSD_TYPES:
+        return "value"
+    return "identifier"
+
+
+def _header_lines(term_id, name, definition, comment=None, subset=QC_SUBSET):
     lines = [
         "[Term]",
-        f"id: {NEW_TERM_PLACEHOLDER}",
-        f"name: {p['name']}",
-        f'def: "{p["def"]}" [PSI:MS]',
+        f"id: {term_id}",
+        f"name: {name}",
+        f'def: "{definition}" [PSI:MS]',
+        f"subset: {subset or QC_SUBSET}",
     ]
-    if p["comment"]:
-        lines.append(f"comment: {p['comment']}")
+    if comment:
+        lines.append(f"comment: {comment}")
+    return lines
+
+
+def generate_obo_block(result, cv_index):
+    """generate a new OBO [Term] block in the layout of the released psi-ms 4.2 QC terms. every accession in it is resolved against the downloaded CV so the block can be pasted into a term request without hand checking the numbers"""
+    p = resolve_term_parts(result, cv_index)
+    lines = _header_lines(
+        NEW_TERM_PLACEHOLDER, p["name"], p["def"], p["comment"],
+        cv_index.get("qc_subset"),
+    )
     for sname, scope, xref in p["synonyms"]:
         lines.append(f'synonym: "{sname}" {scope} [{xref}]')
     for x in p["xrefs"]:
         lines.append(f"xref: {x}")
     if p["value_type_id"]:
         lines.append(f"is_a: {p['value_type_id']} ! {p['value_type']}")
-    if p["xsd_type"]:
+    for cid, cname in p["categories"]:
+        lines.append(f"relationship: has_metric_category {cid} ! {cname}")
+    is_table = p["value_type"] == "table"
+    #released table terms declare neither a value type nor a unit, both live on the column terms
+    if p["xsd_type"] and not is_table:
         lines.append(
-            f"relationship: has_value_type {p['xsd_type']}"
-            " ! The allowed value-type for this CV term"
+            f"relationship: has_value_type {p['xsd_type']}{VALUE_TYPE_COMMENT}"
         )
-    #spec 4.1: a table carries no unit of its own, its units come from the has_units of each column term
-    if p["value_type"] != "table":
+    if not is_table:
         for uid, uname in p["units"]:
             lines.append(f"relationship: has_units {uid} ! {uname}")
-    if p["value_concept"][0]:
+    if p["value_concept"][0] and not is_table:
         lines.append(
             f"relationship: has_value_concept {p['value_concept'][0]}"
             f" ! {p['value_concept'][1]}"
         )
-    for cid, cname in p["categories"]:
-        lines.append(f"relationship: has_metric_category {cid} ! {cname}")
     for cid, cname in p["columns"]:
         lines.append(f"relationship: has_column {cid} ! {cname}")
     for nc in p["new_columns"]:
@@ -1482,33 +1707,42 @@ def generate_obo_block(result, cv_index):
 
 
 def generate_new_column_blocks(parts, cv_index):
-    """draft [Term] blocks for the table columns that do not exist yet. each is is_a QC non-metric term: a column is not a metric, a term with no is_a floats at the top level of the CV"""
-    parent_id = cv_index["non_metric_parent_id"]
-    parent_name = cv_index["non_metric_parent_name"]
+    """draft [Term] blocks for the table columns that do not exist yet, following the released psi-ms 4.2 pattern: a value column is is_a single value with its own has_units (as MS:4000251 to MS:4000255), an identifier or label column is is_a QC non-metric term with xsd:string and no unit (as MS:4000238)"""
+    nm_id = cv_index["non_metric_parent_id"]
+    nm_name = cv_index["non_metric_parent_name"]
+    sv_id = cv_index.get("single_value_id", QC_SINGLE_VALUE_ID)
+    sv_name = cv_index["id_to_name"].get(sv_id, "single value")
     blocks = []
     for nc in parts["new_columns"]:
-        lines = [
-            "[Term]",
-            f"id: {nc['placeholder_id']}",
-            f"name: {nc['name']}",
-            f'def: "{nc["def"] or "TODO: define this column term."}" [PSI:MS]',
-        ]
+        lines = _header_lines(
+            nc["placeholder_id"], nc["name"],
+            nc["def"] or "TODO: define this column term.",
+            nc.get("comment"),
+            cv_index.get("qc_subset"),
+        )
         for x in nc["xrefs"]:
             lines.append(f"xref: {x}")
-        lines.append(f"is_a: {parent_id} ! {parent_name}")
-        lines.append(
-            f"relationship: has_value_type {nc['xsd_type']}"
-            " ! The allowed value-type for this CV term"
-        )
-        if nc.get("concept_id"):
+        if nc.get("role") == "identifier":
+            lines.append(f"is_a: {nm_id} ! {nm_name}")
             lines.append(
-                f"relationship: has_value_concept {nc['concept_id']}"
-                f" ! {nc['concept_name']}"
+                f"relationship: has_value_type xsd:string{VALUE_TYPE_COMMENT}"
             )
-        if nc["unit_id"]:
+        else:
+            lines.append(f"is_a: {sv_id} ! {sv_name}")
             lines.append(
-                f"relationship: has_units {nc['unit_id']} ! {nc['unit_name']}"
+                f"relationship: has_value_type {nc['xsd_type']}"
+                f"{VALUE_TYPE_COMMENT}"
             )
+            if nc["unit_id"]:
+                lines.append(
+                    f"relationship: has_units {nc['unit_id']}"
+                    f" ! {nc['unit_name']}"
+                )
+            if nc.get("concept_id"):
+                lines.append(
+                    f"relationship: has_value_concept {nc['concept_id']}"
+                    f" ! {nc['concept_name']}"
+                )
         blocks.append((nc["placeholder_id"], nc["name"], "\n".join(lines)))
     return blocks
 
@@ -1535,6 +1769,14 @@ def _is_identifier_column(new_column):
 
 def _states_a_format(definition):
     return bool(FORMAT_HINT_RE.search(definition or ""))
+
+
+def _is_string_column(cv_index, column_id):
+    """an existing column typed xsd:string is an identifier or label, no unit expected"""
+    if column_id in PREFERRED_IDENTIFIER_COLUMNS:
+        return True
+    term = cv_index["id_to_term"].get(column_id) or {}
+    return (term.get("xsd_value_type") or "").startswith("xsd:string")
 
 
 def validate_generated_term(parts, cv_index, proposed_name=None):
@@ -1578,6 +1820,16 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
                 "asked about: the OBO block, value type and scope below "
                 "describe the drafted name, not necessarily your proposal. "
                 "Redesign advice belongs in the consolidation suggestion.")
+
+    subset = cv_index.get("qc_subset")
+    if subset:
+        add("ok", "CV layout",
+            f"subset: {subset}, as on {cv_index.get('qc_subset_count', 0)} of "
+            f"{cv_index.get('qc_term_count', 0)} QC terms in this CV version.")
+    else:
+        add("warning", "CV layout",
+            f"This CV version puts no subset on its QC terms, the draft uses "
+            f"'subset: {QC_SUBSET}' as in psi-ms 4.2.")
 
     if not parts["def"]:
         add("error", "4.1 Definition", "The definition is empty.")
@@ -1631,7 +1883,8 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
         if n_new:
             add("warning", "4.1 Table columns",
                 f"{n_new} column term(s) do not exist in the CV yet and are "
-                "drafted below as separate QC non-metric terms: "
+                "drafted below as separate terms (value columns as single "
+                "value terms, identifier columns as QC non-metric terms): "
                 + ", ".join(nc["name"] for nc in parts["new_columns"])
                 + ". They must be accepted and assigned real accessions "
                 "before the placeholder ids in the has_column lines can be "
@@ -1648,13 +1901,19 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
                     + ", ".join(f"{u[0]} {u[1]}" for u in cu)
                     + ". The specification asks you to state in the table "
                     "definition which one this metric expects.")
-            elif not cu:
+            elif not cu and not _is_string_column(cv_index, cid):
                 add("warning", "4.1 Table columns",
                     f"Column {cid} ({cname}) declares no has_units, so its "
                     "unit is not machine readable. That is fine for "
                     "identifier and label columns, otherwise pick a column "
                     "term that carries a unit.")
         for nc in parts["new_columns"]:
+            if nc.get("role") == "value" and not nc["unit_id"]:
+                add("error", "4.1 Table columns",
+                    f"Proposed value column '{nc['name']}' has no resolvable "
+                    "unit. A value column is drafted as a single value term "
+                    "and has_units is REQUIRED for it, use UO:0000186 ! "
+                    "dimensionless unit for a dimensionless quantity.")
             if not nc["def"]:
                 add("warning", "4.1 Table columns",
                     f"Proposed column term '{nc['name']}' has no definition.")
@@ -1687,7 +1946,11 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
             add("ok", "4.1 Units",
                 f"has_units {parts['units'][0][0]} ! {parts['units'][0][1]}")
 
-    if parts["xsd_type"]:
+    if parts["value_type"] == "table":
+        add("ok", "4.1 Value type detail",
+            "No has_value_type on the table itself, as in the released table "
+            "terms: each column term declares its own.")
+    elif parts["xsd_type"]:
         if parts["xsd_type"] in QC_PREFERRED_XSD_TYPES:
             add("ok", "4.1 Value type detail",
                 f"has_value_type {parts['xsd_type']}")
@@ -1704,23 +1967,38 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
             "recognised.")
 
     cat_names = [c[1] for c in parts["categories"]]
-    if not any(c in ("ID based metric", "ID free metric") for c in cat_names):
+    families = cv_index.get("category_family", {})
+    id_cats = [c for c in cat_names if c in ID_CATEGORY_NAMES]
+    run_cats = [c for c in cat_names if c in RUN_SCOPE_CATEGORY_NAMES]
+    subject_cats = [
+        n for cid, n in parts["categories"] if families.get(cid) == "subject"
+    ]
+    if len(id_cats) > 1:
+        add("error", "4.1 Categorization",
+            "The term is categorised as both 'ID based metric' and 'ID free "
+            "metric', pick one.")
+    elif not id_cats:
         add("warning", "4.1 Categorization",
             "It is RECOMMENDED to state whether the metric is an "
             "'ID based metric' or an 'ID free metric'.")
     else:
         add("ok", "4.1 Categorization", ", ".join(cat_names))
-
-    #a table with one row per feature summarising several runs is a multi run metric
-    if parts["value_type"] == "table" and not any(
-        c in ("multiple runs based metric", "multiple spectra based metric")
-        for c in cat_names
-    ):
+    if len(run_cats) > 1:
+        add("error", "4.1 Categorization",
+            "The term is categorised as both 'single run based metric' and "
+            "'multiple runs based metric', pick one.")
+    elif not run_cats:
         add("warning", "4.1 Categorization",
-            "A table reports many rows. If the rows come from several runs add "
-            "'multiple runs based metric', if they come from many spectra of "
-            "one run add 'single run based metric' and 'multiple spectra "
-            "based metric'.")
+            "Released QC metrics state their run scope, add 'single run "
+            "based metric' or 'multiple runs based metric'.")
+    if not subject_cats and "quantification based metric" not in cat_names:
+        add("warning", "4.1 Categorization",
+            "No subject-area category (a subclass of QC metric since psi-ms "
+            "4.2, such as 'MS1 metric', 'MS2 metric', 'retention time metric', "
+            "'chromatogram metric' or 'imaging metric'). Add the one that "
+            "says what the metric is about so related metrics stay easy to "
+            "find.")
+
 
     if parts["unknown_categories"]:
         add("warning", "4.1 Categorization",
@@ -1731,7 +2009,9 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
             "Dropped columns that are neither in the CV nor drafted as new "
             "terms: " + ", ".join(str(c) for c in parts["unknown_columns"]))
 
-    if parts["value_concept"][0]:
+    if parts["value_type"] == "table":
+        pass
+    elif parts["value_concept"][0]:
         add("ok", "4.1 Value concept",
             f"has_value_concept {parts['value_concept'][0]} "
             f"! {parts['value_concept'][1]}")
@@ -1743,6 +2023,17 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
     return checks
 
 
+def _ntuple_example_length(parts):
+    """a [min, max] range is a pair, quantiles default to the Q1 Q2 Q3 triplet"""
+    text = (parts.get("def") or "").lower() + " " + (parts.get("name") or "").lower()
+    if parts["value_concept"][0] == "STATO:0000035":
+        return 2
+    if re.search(r"\[\s*min\s*,\s*max\s*\]|minimum and maximum|"
+                 r"\b(range|bounds|limits|pair)\b", text):
+        return 2
+    return 3
+
+
 def generate_mzqc_snippet(parts, cv_index):
     snippet = {
         "accession": NEW_TERM_PLACEHOLDER,
@@ -1750,26 +2041,16 @@ def generate_mzqc_snippet(parts, cv_index):
         "description": parts["def"],
     }
     if parts["value_type"] == "table":
-        cols = [
-            (cid, cname, column_units(cv_index, cid))
-            for cid, cname in parts["columns"] + parts["optional_columns"]
-        ]
-        for nc in parts["new_columns"]:
-            cu = (
-                [(nc["unit_id"], nc["unit_name"])] if nc["unit_id"] else []
-            )
-            cols.append((nc["placeholder_id"], nc["name"], cu))
-        snippet["value"] = {name: [] for _, name, _ in cols} or {"column": []}
-        units = []
-        for _, _, cu in cols:
-            if len(cu) == 1:
-                units.append({"accession": cu[0][0], "name": cu[0][1]})
-            elif len(cu) > 1:
-                units.append({"accession": cu[0][0], "name": cu[0][1],
-                              "_ambiguous": [u[0] for u in cu]})
-            else:
-                units.append(None)
-        snippet["unit"] = units
+        #mzQC keys each table column by the accession of its column term (the
+        #validator compares the keys with has_column), and a table carries no
+        #unit field: the units are defined on the column terms in the CV
+        col_ids = [cid for cid, _ in parts["columns"]]
+        col_ids += [nc["placeholder_id"] for nc in parts["new_columns"]
+                    if not nc["optional"]]
+        col_ids += [cid for cid, _ in parts["optional_columns"]]
+        col_ids += [nc["placeholder_id"] for nc in parts["new_columns"]
+                    if nc["optional"]]
+        snippet["value"] = {cid: [] for cid in col_ids} or {"MS:4000XXX": []}
     else:
         if parts["xsd_type"] in ("xsd:int", "xsd:integer",
                                  "xsd:nonNegativeInteger",
@@ -1785,7 +2066,7 @@ def generate_mzqc_snippet(parts, cv_index):
         if parts["value_type"] == "single value":
             snippet["value"] = base
         elif parts["value_type"] == "n-tuple":
-            snippet["value"] = [base, base, base]
+            snippet["value"] = [base] * _ntuple_example_length(parts)
         else:
             snippet["value"] = [[base, base], [base, base]]
         if parts["units"]:
@@ -1808,6 +2089,8 @@ def reconstruct_obo_block(raw_term):
     if raw_term.get("def"):
         xrefs = ", ".join(raw_term.get("def_xrefs", ["PSI:MS"]))
         lines.append(f'def: "{raw_term["def"]}" [{xrefs}]')
+    for sub in raw_term.get("subsets", []):
+        lines.append(f"subset: {sub}")
     if raw_term.get("comment"):
         lines.append(f"comment: {raw_term['comment']}")
     for syn in raw_term.get("synonyms", []):
@@ -2024,24 +2307,72 @@ def _scope_hint_for(term_display):
     return ""
 
 
+KIND_LABELS = {
+    "metric": "QC_METRIC",
+    "column_metric": "COLUMN_VALUE_TERM",
+    "category": "CATEGORY",
+    "non_metric": "QC_NON_METRIC",
+    "structural": "STRUCTURAL",
+    "column_model": "COLUMN_MODEL",
+    "base": "BASE_TERM",
+}
+
+
 def _build_term_type_annotations(candidate_display_terms):
-    """build a compact table labelling each candidate as base or QC metric"""
+    """build a compact table labelling each candidate by its role in the CV"""
     rows = []
     for t in candidate_display_terms:
-        if _is_qc_metric_term(t):
-            kind = "QC_METRIC"
+        kind = t.get("kind") or ("metric" if _is_qc_metric_term(t) else "base")
+        label = KIND_LABELS.get(kind, "BASE_TERM")
+        if kind in ("metric", "column_metric"):
             scope_hint = _scope_hint_for(t)
-        else:
-            kind = "BASE_TERM"
+        elif kind == "base":
             scope_hint = "  (per-occurrence attribute)"
-        rows.append(f"  {t['id']}  [{kind}]{scope_hint}  {t['name']}")
+        else:
+            scope_hint = ""
+        obs = "  OBSOLETE" if t.get("is_obsolete") else ""
+        rows.append(f"  {t['id']}  [{label}]{scope_hint}{obs}  {t['name']}")
+    return "\n".join(rows)
+
+
+def _build_metric_catalogue(cv_index):
+    """one line per active QC metric in the CV, so the overlap check can never
+    miss an existing metric just because retrieval did not surface it"""
+    rows = []
+    for mid in cv_index["catalogue_ids"]:
+        term = cv_index["id_to_term"][mid]
+        vtype = derive_value_type_from_is_a(term, cv_index) or "?"
+        names = cv_index["id_to_name"]
+        cats = [names.get(extract_id(c)) or extract_name(c)
+                for c in term.get("categories", [])]
+        units = [names.get(extract_id(u)) or extract_name(u)
+                 for u in term.get("units", [])]
+        cols = [extract_id(c) for c in term.get("columns", [])]
+        bits = [f"{mid}", term["name"], vtype]
+        if units:
+            bits.append("unit=" + ",".join(units))
+        if cols:
+            bits.append("cols=" + ",".join(cols))
+        if cats:
+            bits.append("cat=" + ",".join(cats))
+        if cv_index["term_kind"].get(mid) == "column_metric":
+            bits.append("column value term")
+        rows.append("  " + " | ".join(bits))
     return "\n".join(rows)
 
 
 def _build_vocab_tables(cv_index):
+    family_label = {
+        "aspect": "aspect", "subject": "subject area", "other": "other",
+    }
+    fam = cv_index.get("category_family", {})
     cats = "\n".join(
-        f"    {cid}  {cname}"
-        for cname, cid in sorted(cv_index["category_name_to_id"].items())
+        f"    {cid}  {cname}  [{family_label.get(fam.get(cid), 'other')}]"
+        for cname, cid in sorted(
+            cv_index["category_name_to_id"].items(),
+            key=lambda x: ({"aspect": 0, "subject": 1}.get(
+                fam.get(x[1]), 2), x[0].lower()),
+        )
     )
     units = "\n".join(
         f"    {uid}  {uname}"
@@ -2139,9 +2470,38 @@ def build_spec_rules_section(cv_index):
         "  value represents. Use ONLY these accessions:",
         concepts,
         "",
-        "  METRIC CATEGORIES (spec 4.1): it is RECOMMENDED to state ID based",
-        "  vs ID free, plus context categories. Use ONLY these accessions:",
+        "  METRIC CATEGORIES (spec 4.1, has_metric_category). Since psi-ms",
+        "  4.2 they form two families. ASPECT categories (is_a QC metric",
+        "  category) say how the value is obtained: exactly one of 'ID based",
+        "  metric' / 'ID free metric', exactly one of 'single run based",
+        "  metric' / 'multiple runs based metric', optionally 'single",
+        "  spectrum based metric' or 'multiple spectra based metric',",
+        "  'quantification based metric', QC sample categories. SUBJECT AREA",
+        "  categories (is_a QC metric) say what the value is about: 'MS1",
+        "  metric', 'MS2 metric', 'MS metric' (MS3+ or generic acquisition),",
+        "  'ion source metric', 'retention time metric', 'chromatogram",
+        "  metric', 'XIC metric', 'sample preparation metric', 'environment",
+        "  metric', 'imaging metric'. Pick the most specific subject area",
+        "  (MS1 metric rather than MS metric). Use ONLY these accessions:",
         cats,
+        "",
+        "  PSI-MS 4.2 TERM LAYOUT (how the released QC terms are written):",
+        "   - Every QC term carries 'subset: mzQC' (the app adds it).",
+        "   - A metric is is_a exactly one value type, never is_a a category.",
+        "   - A table declares neither has_value_type nor has_units nor",
+        "     has_value_concept, all three live on its column terms.",
+        "   - A column that carries a measured quantity is itself a single",
+        "     value term with has_value_type, has_units and optionally",
+        "     has_value_concept (e.g. MS:4000251 coefficient of variation of",
+        "     concentration, MS:4000253 coefficient of determination).",
+        "   - A column that only names the row is an identifier term with",
+        "     xsd:string and no unit, e.g. MS:1004040 targeted feature",
+        "     identifier, MS:4000238 targeted compound name, MS:1000878",
+        "     external reference identifier, MS:1003169 proforma peptidoform",
+        "     sequence. New identifier terms go under QC non-metric term.",
+        "   - has_relation links the metric to the quantity or data it is",
+        "     computed from or summarises, when neither is_a nor part_of",
+        "     applies (e.g. a TIC metric to MS:1000285 total ion current).",
         "",
         "  TABLE COLUMN TERMS: these accessions are already used as columns",
         "  in this CV and are ALWAYS allowed in suggested_columns, in addition",
@@ -2172,6 +2532,7 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
 
     id_lookup = _build_id_lookup_table(candidate_display_terms)
     term_type_table = _build_term_type_annotations(candidate_display_terms)
+    catalogue = _build_metric_catalogue(cv_index)
 
     json_example = (
         "{\n"
@@ -2188,7 +2549,8 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
         "\n"
         + dim_keys_example + ",\n"
         "\n"
-        '  "suggested_categories": ["ID free metric", "MS2 metric"],\n'
+        '  "suggested_categories": ["ID free metric", '
+        '"single run based metric", "MS2 metric"],\n'
         '  "suggested_units": ["parts per million"],\n'
         '  "suggested_value_concept": '
         '{"id": "STATO:0000401", "name": "sample mean"},\n'
@@ -2197,16 +2559,18 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
         '    {"id": "MS:4000072", "name": "observed mass accuracy"}\n'
         "  ],\n"
         '  "suggested_columns": [\n'
-        '    {"id": "MS:1000041", "name": "charge state", "optional": false}\n'
+        '    {"id": "MS:1004040", "name": "targeted feature identifier", '
+        '"optional": false}\n'
         "  ],\n"
         '  "suggested_new_column_terms": [\n'
         "    {\n"
-        '      "name": "signal-to-blank ratio",\n'
-        '      "def": "Ratio between the quantitative signal measured in a '
-        'sample and the quantitative signal measured in a corresponding blank '
-        'sample.",\n'
+        '      "name": "peak tailing factor",\n'
+        '      "role": "value",\n'
+        '      "def": "Ratio of the full peak width to twice the front '
+        'half-width of a chromatographic peak, measured at 5 percent of the '
+        'peak height.",\n'
         '      "xsd_type": "xsd:float",\n'
-        '      "unit": "ratio",\n'
+        '      "unit": "dimensionless unit",\n'
         '      "value_concept": null,\n'
         '      "optional": false,\n'
         '      "xrefs": []\n'
@@ -2260,8 +2624,9 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
 
         #id accuracy rules
         "CRITICAL -- ACCESSION NUMBER ACCURACY RULES:\n"
-        "The following is the COMPLETE list of IDs available to you for\n"
-        "overlap_results and suggested_relations.\n"
+        "The id_lookup_table below plus the <qc_metric_catalogue> are the\n"
+        "COMPLETE list of IDs available to you for overlap_results and\n"
+        "suggested_relations.\n"
         "You MUST NOT fabricate, guess, or recall from memory any accession\n"
         "number that is not in this list. Every id you write in overlap_results,\n"
         "suggested_relations, or the definition text MUST appear here.\n"
@@ -2272,13 +2637,25 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
         "in verdict_summary WITHOUT inventing an accession number.\n\n"
         "<id_lookup_table>\n" + id_lookup + "\n</id_lookup_table>\n\n",
 
+        "COMPLETE QC METRIC CATALOGUE -- every active metric in this CV\n"
+        "version, one per line: id | name | value type | unit | columns |\n"
+        "categories. The detailed <relevant_terms> above are only a subset;\n"
+        "check THIS list for duplicates and high overlaps before declaring a\n"
+        "metric new. Lines marked 'column value term' are single value terms\n"
+        "that exist to type a table column.\n"
+        "<qc_metric_catalogue>\n" + catalogue + "\n</qc_metric_catalogue>\n\n",
+
         #term type annotations
         "CRITICAL -- TERM TYPE CLASSIFICATION:\n"
-        "Each candidate term is classified below as either BASE_TERM or\n"
-        "QC_METRIC, with a scope hint. You MUST use this information during\n"
-        "overlap analysis (Step 8). BASE_TERM entries define raw attributes,\n"
-        "instrument concepts, or per-occurrence quantities. QC_METRIC entries\n"
-        "define aggregated quality measures.\n\n"
+        "Each candidate term is labelled below with its role in the CV and,\n"
+        "for metrics, a scope hint. You MUST use this during overlap\n"
+        "analysis (Step 8). QC_METRIC: an aggregated quality measure.\n"
+        "COLUMN_VALUE_TERM: a single value term that types a table column.\n"
+        "BASE_TERM: a raw attribute, instrument concept or per-occurrence\n"
+        "quantity. CATEGORY: a has_metric_category target. QC_NON_METRIC:\n"
+        "identifier, label or parameter terms. STRUCTURAL: roots and value\n"
+        "types. Only QC_METRIC and COLUMN_VALUE_TERM entries can ever be\n"
+        "'duplicate' or 'high'.\n\n"
         "<term_type_table>\n" + term_type_table + "\n</term_type_table>\n\n",
 
         f"NOTE: {len(candidate_display_terms)} of {total_count} terms shown "
@@ -2363,6 +2740,12 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
         "    ID based if the metric needs identified peptides, compounds or\n"
         "    lipids (including as a filter or as the row key), ID free if it\n"
         "    can be computed from raw or quantitative data alone.\n"
+        "    ALWAYS include exactly one of 'single run based metric' or\n"
+        "    'multiple runs based metric'.\n"
+        "    Include the most specific SUBJECT AREA category (MS1 metric, MS2\n"
+        "    metric, retention time metric, chromatogram metric, XIC metric,\n"
+        "    imaging metric ...) unless the metric is purely a\n"
+        "    quantification result.\n"
         "    * A table with one row per spectrum reports on many spectra of\n"
         "      one run, so it SHOULD carry both 'single run based metric' and\n"
         "      'multiple spectra based metric'.\n"
@@ -2435,12 +2818,20 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
         "      ontologies.\n"
         "  (b) If a genuinely required column does NOT exist in either list,\n"
         "      do NOT invent an accession and do NOT silently drop the column.\n"
-        "      Put it in suggested_new_column_terms with name, def, xsd_type,\n"
-        "      unit (a name from the unit list, or null for an identifier or\n"
-        "      label column), optional and xrefs. The app drafts each of these\n"
-        f"      as its own OBO term under {non_metric_parent}, which is where\n"
-        "      column terms belong: they are not metrics, and a term with no\n"
-        "      is_a floats at the top level of the CV.\n"
+        "      Put it in suggested_new_column_terms with name, role, def,\n"
+        "      xsd_type, unit, optional and xrefs. role is 'value' for a\n"
+        "      column that reports a quantity and 'identifier' for a column\n"
+        "      that names the row. Following the released psi-ms 4.2 tables,\n"
+        "      the app drafts a value column as a single value term (is_a\n"
+        "      single value) that MUST carry a unit from the unit list, and an\n"
+        f"      identifier column under {non_metric_parent} with xsd:string\n"
+        "      and unit null.\n"
+        "      Before drafting an identifier column, reuse the existing one:\n"
+        "      MS:1004040 targeted feature identifier for targeted features\n"
+        "      (lipids, metabolites, transitions), MS:4000238 targeted\n"
+        "      compound name plus MS:1000878 external reference identifier for\n"
+        "      targeted compounds, MS:1003169 proforma peptidoform sequence for\n"
+        "      peptides, MS:1003063 universal spectrum identifier for spectra.\n"
         "      Keep these column terms GENERIC and reusable across studies,\n"
         "      not specific to one workflow or one software package.\n"
         "      Each entry may also carry value_concept: the statistical\n"
@@ -2498,8 +2889,13 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
         "FUNDAMENTAL DISTINCTION -- BASE TERMS vs QC METRICS:\n"
         "  (a) BASE TERMS (BASE_TERM in term_type_table): raw per-occurrence\n"
         "      attributes. NEVER 'duplicate' or 'high' vs a QC metric.\n"
-        "  (b) QC METRICS (QC_METRIC in term_type_table): aggregated quality\n"
-        "      measures.\n\n"
+        "  (b) QC METRICS (QC_METRIC in term_type_table and every line of the\n"
+        "      qc_metric_catalogue): aggregated quality measures.\n"
+        "  (c) CATEGORY, QC_NON_METRIC and STRUCTURAL entries are never\n"
+        "      overlap candidates above 'moderate'.\n"
+        "  (d) An obsolete metric is at most 'moderate'; name its\n"
+        "      replacement in the reasoning if it has one.\n"
+        "  Scan the WHOLE qc_metric_catalogue, not only relevant_terms.\n\n"
 
         "OVERLAP LEVEL DEFINITIONS:\n"
         '  "duplicate" = SAME quantity, SAME statistic, SAME scope, SAME\n'
@@ -2712,13 +3108,55 @@ def _parse_json_response(raw):
 
 #post processing
 
-def _validate_returned_ids(result, valid_id_set, cv_index):
-    """strip accession numbers the model fabricated. overlaps plus relations must come from the candidate set. columns plus value concepts may be any CV term because retrieval does not surface every legal column"""
+def _as_ref(item):
+    """the model sometimes returns a bare accession or name instead of an object"""
+    if isinstance(item, dict):
+        return item
+    text = str(item or "").strip()
+    m = re.match(r"^([A-Za-z]+:[A-Za-z0-9]+)\s*(?:!|-|\()?\s*(.*?)\)?$", text)
+    if m:
+        return {"id": m.group(1), "name": m.group(2).strip()}
+    return {"id": "", "name": text}
+
+
+def _as_ref_list(value):
+    if not isinstance(value, list):
+        return []
+    return [_as_ref(v) for v in value if v]
+
+
+IDENTIFIER_COLUMN_RULES = (
+    (("feature",), ("identifier", "id", "name", "label", "key"), "MS:1004040"),
+    (("compound",), ("name",), "MS:4000238"),
+    (("usi",), (), "MS:1003063"),
+    (("universal", "spectrum"), ("identifier",), "MS:1003063"),
+    (("peptidoform",), (), "MS:1003169"),
+    (("proforma",), (), "MS:1003169"),
+)
+
+
+def match_existing_identifier_column(cv_index, name):
+    """map a drafted identifier column onto the identifier term the CV
+    already uses for that role (MS:1004040 targeted feature identifier ...)"""
+    tokens = set(re.split(r"[^a-z0-9]+", (name or "").lower()))
+    for must_all, any_of, cid in IDENTIFIER_COLUMN_RULES:
+        if cid not in cv_index["id_to_name"]:
+            continue
+        if all(t in tokens for t in must_all) and (
+            not any_of or any(t in tokens for t in any_of)
+        ):
+            return cid, cv_index["id_to_name"][cid]
+    return None, None
+
+
+def _validate_returned_ids(result, valid_overlap_ids, valid_relation_ids,
+                           cv_index):
+    """strip accession numbers the model fabricated. overlaps must come from the candidate set or the metric catalogue, relations from the candidates or the catalogue. columns plus value concepts may be any CV term because retrieval does not surface every legal column"""
     warnings = []
     cleaned_overlaps = []
-    for item in result.get("overlap_results", []):
+    for item in _as_ref_list(result.get("overlap_results")):
         tid = item.get("id", "")
-        if tid in valid_id_set:
+        if tid in valid_overlap_ids:
             cleaned_overlaps.append(item)
         else:
             warnings.append(
@@ -2728,9 +3166,12 @@ def _validate_returned_ids(result, valid_id_set, cv_index):
     result["overlap_results"] = cleaned_overlaps
 
     cleaned_rels = []
-    for rel in result.get("suggested_relations", []):
+    for rel in _as_ref_list(result.get("suggested_relations")):
         rid = rel.get("id", "")
-        if rid in valid_id_set:
+        if not rid:
+            rid, _ = resolve_cv_term(cv_index, rel)
+            rel["id"] = rid or ""
+        if rid in valid_relation_ids:
             cleaned_rels.append(rel)
         else:
             warnings.append(
@@ -2759,6 +3200,7 @@ def _validate_returned_ids(result, valid_id_set, cv_index):
                         col.get("xsd_type") if isinstance(col, dict) else ""
                     ),
                     "unit": col.get("unit") if isinstance(col, dict) else None,
+                    "role": col.get("role") if isinstance(col, dict) else None,
                     "optional": (
                         bool(col.get("optional"))
                         if isinstance(col, dict) else False
@@ -2769,7 +3211,6 @@ def _validate_returned_ids(result, valid_id_set, cv_index):
                     f"Column '{label}' is not in the CV, it was moved to the "
                     "proposed new column terms."
                 )
-    result["suggested_columns"] = cleaned_cols
 
     #a proposed column whose name already exists in cv is not new, resolve it into a real column rather than drafting a duplicate term
     kept_new = []
@@ -2780,6 +3221,13 @@ def _validate_returned_ids(result, valid_id_set, cv_index):
         if not name:
             continue
         cid, cname = resolve_column(cv_index, {"id": "", "name": name})
+        reason = "already exists as"
+        if not cid:
+            xsd = (nc.get("xsd_type") or "").strip()
+            uid, _ = resolve_unit(cv_index, nc.get("unit"))
+            if new_column_role(nc, xsd, uid) == "identifier":
+                cid, cname = match_existing_identifier_column(cv_index, name)
+                reason = "is the role of the existing identifier column"
         if cid:
             if cid not in {c["id"] for c in cleaned_cols}:
                 cleaned_cols.append({
@@ -2787,7 +3235,7 @@ def _validate_returned_ids(result, valid_id_set, cv_index):
                     "optional": bool(nc.get("optional")),
                 })
             warnings.append(
-                f"Proposed column term '{name}' already exists as {cid}, it "
+                f"Proposed column term '{name}' {reason} {cid} ({cname}), it "
                 "was used directly instead of being drafted as a new term."
             )
             continue
@@ -2809,7 +3257,7 @@ def _validate_returned_ids(result, valid_id_set, cv_index):
             result["suggested_value_concept"] = None
 
     if warnings:
-        existing_verdict = result.get("verdict_summary", "")
+        existing_verdict = result.get("verdict_summary", "") or ""
         note = (
             " [Post-processing note: "
             + " ".join(warnings)
@@ -2819,54 +3267,69 @@ def _validate_returned_ids(result, valid_id_set, cv_index):
     return result
 
 
-def _enforce_base_term_overlap_cap(result, candidate_display_terms):
-    """downgrade duplicate/high overlap with a base term to moderate"""
-    base_term_ids = {
-        t["id"] for t in candidate_display_terms
-        if not _is_qc_metric_term(t)
-    }
-    if not base_term_ids:
-        return result
-
-    relation_ids = {
-        r.get("id") for r in result.get("suggested_relations", [])
-    }
-
+def _enforce_overlap_caps(result, cv_index):
+    """deterministic overlap rules: only an active QC metric can be a duplicate or a high overlap. a base term, category, value type, non-metric term or obsolete term is capped at moderate"""
+    kinds = cv_index["term_kind"]
+    relation_ids = {r.get("id") for r in result.get("suggested_relations", [])}
     downgraded = []
     for item in result.get("overlap_results", []):
         tid = item.get("id", "")
-        level = item.get("overlap_level", "low").lower()
-        if tid not in base_term_ids:
+        level = str(item.get("overlap_level", "low")).lower().strip()
+        if level not in OVERLAP_RANK:
+            level = "low"
+        item["overlap_level"] = level
+        term = cv_index["id_to_term"].get(tid, {})
+        item["is_obsolete"] = bool(term.get("is_obsolete"))
+        if level not in ("duplicate", "high"):
             continue
-        if level in ("duplicate", "high"):
+        reason = None
+        if not is_overlap_eligible(cv_index, tid):
+            label = KIND_LABELS.get(kinds.get(tid, "base"), "BASE_TERM")
+            reason = f"it is a {label} entry, not a QC metric"
+        elif term.get("is_obsolete"):
+            repl = term.get("replaced_by")
+            reason = "it is obsolete" + (
+                f", its replacement is {repl}" if repl else ""
+            )
+        if reason:
             item["overlap_level"] = "moderate"
             item["reasoning"] = (
-                f"[Auto-corrected from '{level}' to 'moderate': "
-                f"{item.get('name', tid)} is a base vocabulary term "
-                f"(per-occurrence attribute), not a QC metric.] "
-                + item.get("reasoning", "")
+                f"[Auto-corrected from '{level}' to 'moderate': {reason}.] "
+                + (item.get("reasoning") or "")
             )
             downgraded.append(item)
-            level = "moderate"
-        if level == "moderate" and tid not in relation_ids:
-            result.setdefault("suggested_relations", []).append({
-                "id": tid, "name": item.get("name", ""),
-            })
-            relation_ids.add(tid)
+            #a base term the model took for the same metric is the quantity
+            #the metric summarises, the has_relation target
+            if kinds.get(tid) == "base" and tid not in relation_ids:
+                result.setdefault("suggested_relations", []).append({
+                    "id": tid, "name": item.get("name", ""),
+                })
+                relation_ids.add(tid)
 
     if downgraded:
-        new_top = max_overlap_level(result.get("overlap_results", []))
-        if new_top not in ("duplicate", "high"):
-            result["is_new"] = True
-            names = ", ".join(
-                f"{d.get('id')} ({d.get('name', '?')})" for d in downgraded
-            )
-            existing_verdict = result.get("verdict_summary", "")
-            result["verdict_summary"] = (
-                f"[Auto-corrected verdict: overlap with base term(s) "
-                f"{names} was downgraded to 'moderate'.] "
-                + existing_verdict
-            )
+        names = ", ".join(
+            f"{d.get('id')} ({d.get('name', '?')})" for d in downgraded
+        )
+        result["verdict_summary"] = (
+            f"[Auto-corrected: overlap with {names} was capped at "
+            "'moderate'.] " + (result.get("verdict_summary") or "")
+        )
+    return result
+
+
+def _sync_verdict(result):
+    top = max_overlap_level(result.get("overlap_results", []))
+    is_new = top not in ("duplicate", "high")
+    model_said = result.get("is_new")
+    if isinstance(model_said, bool) and model_said != is_new:
+        result["verdict_summary"] = (
+            "[Verdict set from the overlap list: the highest overlap is '"
+            + (top or "none") + "', so the metric is "
+            + ("new" if is_new else "not new")
+            + ", the model's own flag said otherwise.] "
+            + (result.get("verdict_summary") or "")
+        )
+    result["is_new"] = is_new
     return result
 
 
@@ -2975,6 +3438,11 @@ def _stabilize_relations(result, candidate_display_terms, cv_index):
         if rid in used_ids:
             continue
 
+        if cv_index["term_kind"].get(rid) in (
+            "structural", "category", "column_model"
+        ):
+            continue
+
         #fall back to the full cv
         term = id_to_term.get(rid) or cv_index["id_to_term"].get(rid, {})
         if term.get("is_obsolete"):
@@ -3020,16 +3488,19 @@ def _canonicalize_returned_names(result, candidate_display_terms, cv_index):
 def postprocess_result(result, candidate_raw, candidate_display, cv_index):
     if not isinstance(result, dict):
         return {}
-    valid_ids = {t["id"] for t in candidate_raw}
-    if valid_ids:
-        result = _validate_returned_ids(result, valid_ids, cv_index)
-    if candidate_display:
-        result = _enforce_base_term_overlap_cap(result, candidate_display)
+    candidate_ids = {t["id"] for t in candidate_raw}
+    catalogue_ids = set(cv_index["catalogue_ids"])
+    result = _validate_returned_ids(
+        result, candidate_ids | catalogue_ids, candidate_ids | catalogue_ids,
+        cv_index,
+    )
+    result = _canonicalize_returned_names(result, candidate_display, cv_index)
+    result = _enforce_overlap_caps(result, cv_index)
     result = _fix_result_name_casing(result)
     result = _enforce_value_type_rules(result, cv_index)
-    if candidate_display:
-        result = _stabilize_relations(result, candidate_display, cv_index)
+    result = _stabilize_relations(result, candidate_display, cv_index)
     result = _canonicalize_returned_names(result, candidate_display, cv_index)
+    result = _sync_verdict(result)
     return result
 
 
@@ -3076,6 +3547,7 @@ def render_compliance_card(checks):
 
 def render_sidebar(display_terms, active_count, api_key, cv_meta, cv_index):
     st.sidebar.header("Configuration")
+    st.sidebar.caption(f"App version {APP_VERSION}")
     if api_key:
         st.sidebar.success("API key loaded.")
     else:
@@ -3097,8 +3569,17 @@ def render_sidebar(display_terms, active_count, api_key, cv_meta, cv_index):
         st.sidebar.warning(f"Download problem: {cv_meta['error']}")
     st.sidebar.write(f"Terms parsed: {len(display_terms)}")
     st.sidebar.write(f"Active terms: {active_count}")
+    fam = cv_index.get("category_family", {})
+    n_aspect = sum(1 for v in fam.values() if v == "aspect")
+    n_subject = sum(1 for v in fam.values() if v == "subject")
     st.sidebar.write(
-        f"Category terms: {len(cv_index['category_name_to_id'])}"
+        f"Category terms: {len(cv_index['category_name_to_id'])} "
+        f"({n_aspect} aspect, {n_subject} subject area)"
+    )
+    st.sidebar.write(f"QC metrics in catalogue: {len(cv_index['catalogue_ids'])}")
+    st.sidebar.write(
+        f"Column models excluded from retrieval: "
+        f"{len(cv_index['column_model_ids'])}"
     )
     st.sidebar.write(f"Column terms: {len(cv_index['used_column_id_to_name'])}")
     st.sidebar.write("Classification: 7 dimensions")
@@ -3246,7 +3727,9 @@ def render_results(result, raw_terms, cv_index):
         )
         mzqc_note = (
             "How the metric would appear in the qualityMetrics array "
-            "(spec 6.16 and section 7), with a placeholder value."
+            "(spec 6.16 and section 7), with a placeholder value. Table "
+            "columns are keyed by the accession of their column term and "
+            "take their units from those terms."
         )
         st.markdown("---")
         if is_new_metric:
@@ -3287,11 +3770,12 @@ def _render_new_column_blocks(column_blocks):
     st.markdown("---")
     st.subheader(f"Draft column terms ({len(column_blocks)})")
     st.caption(
-        "These columns do not exist in the CV yet. Each one is drafted as its "
-        "own term under QC non-metric term, which is where column terms "
-        "belong. Submit them together with the metric above: once they are "
-        "accepted and given real accessions, replace the placeholder ids in "
-        "the has_column lines."
+        "These columns do not exist in the CV yet. Following the released "
+        "psi-ms 4.2 table terms, a value column is drafted as a single value "
+        "term with its own unit and an identifier or label column as a QC "
+        "non-metric term. Submit them together with the metric above: once "
+        "they are accepted and given real accessions, replace the "
+        "placeholder ids in the has_column lines and the mzQC column keys."
     )
     for placeholder, name, block in column_blocks:
         st.write(f"**{placeholder}** -- {name}")
@@ -3520,15 +4004,28 @@ def main():
         )
         return
 
+    #the app version is part of the key, so a parse cached by an older
+    #version of this file is never reused after an update
     raw_terms, display_terms, cv_index = load_metrics(
-        cv_text, _text_hash(cv_text)
+        cv_text, f"{APP_VERSION}:{_text_hash(cv_text)}"
     )
     if not raw_terms:
         st.error("The downloaded psi-ms.obo contained no parsable terms.")
         return
 
+    #chromatographic column models (subset 'columns') are left out of the
+    #graph and the embeddings, they are never metric candidates
+    retrieval_terms = [
+        t for t in raw_terms
+        if t["id"] not in cv_index["column_model_ids"]
+    ]
+    retrieval_skip_ids = (
+        set(cv_index["structural_ids"])
+        | set(cv_index["category_name_to_id"].values())
+    )
+
     #cache key for the resources that must be rebuilt when the cv changes
-    cv_cache_key = _obo_content_hash(raw_terms)
+    cv_cache_key = _obo_content_hash(retrieval_terms)
 
     active_count = sum(1 for t in display_terms if not t.get("is_obsolete"))
     qc_count = sum(1 for t in display_terms if _is_in_qc_namespace(t["id"]))
@@ -3550,10 +4047,10 @@ def main():
 
     G, term_ids, embedding_matrix = None, None, None
     if api_key:
-        G = load_knowledge_graph(raw_terms, cv_cache_key)
+        G = load_knowledge_graph(retrieval_terms, cv_cache_key)
         with st.spinner("Preparing term embeddings ..."):
             term_ids, embedding_matrix = load_embeddings(
-                raw_terms, api_key, cv_cache_key
+                retrieval_terms, api_key, cv_cache_key
             )
 
     st.subheader("Propose a New QC Metric")
@@ -3602,10 +4099,10 @@ def main():
 
         with st.spinner("Retrieving relevant terms ..."):
             candidate_raw = retrieve_relevant_terms(
-                proposed_name, proposed_desc, raw_terms, G,
+                proposed_name, proposed_desc, retrieval_terms, G,
                 term_ids, embedding_matrix, api_key,
                 embed_quota=EMBED_QUOTA, graph_quota=GRAPH_QUOTA,
-                hops=GRAPH_HOP_LIMIT,
+                hops=GRAPH_HOP_LIMIT, skip_ids=retrieval_skip_ids,
             )
             candidate_display = [
                 term_to_display_dict(t, cv_index) for t in candidate_raw
