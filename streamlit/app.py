@@ -49,7 +49,7 @@ CV_CACHE_DIR = os.path.join(SCRIPT_DIR, ".psi_ms_cv_cache")
 CV_CACHE_TTL = 24 * 3600
 CV_DOWNLOAD_TIMEOUT = 90
 CV_API_TIMEOUT = 20
-APP_VERSION = "4.1"
+APP_VERSION = "4.2"
 USER_AGENT = f"psi-ms-qc-metric-proposal-analyzer/{APP_VERSION}"
 
 LOCAL_OBO_FALLBACK = os.path.join(SCRIPT_DIR, "psi-ms.obo")
@@ -1814,6 +1814,17 @@ QUALITY_DIRECTION_RE = re.compile(
 )
 
 
+VALUE_WORD_RE = re.compile(
+    r"\b(count|number|fraction|ratio|percent|mean|median|quantiles?|"
+    r"in an?|of the|per run|during|across)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_vocabulary_name(name):
+    return len(name.split()) <= 3 and not VALUE_WORD_RE.search(name)
+
+
 def _semantic_key(text):
     t = re.sub(r"^\s*\d+\s*[.)]\s*", "", str(text or "").lower())
     words = re.findall(r"[a-z0-9]+", t)
@@ -2080,6 +2091,12 @@ def validate_semantic_categorization(sem, parts, categories):
             "measures_property, missing: " + ", ".join(missing) + ".")
     else:
         new = [n for _, n, ok in sem["entities"] + sem["properties"] if not ok]
+        wordy = [n for n in new if not _is_vocabulary_name(n)]
+        if wordy:
+            add("warning", "Categorization: entity and property",
+                "Entity and property names become shared supporting terms, "
+                "keep them short and generic (one to three words, no run "
+                "context, statistic, unit or count): " + ", ".join(wordy) + ".")
         msg = ("entity " + ", ".join(n for _, n, _ in sem["entities"])
                + "; property " + ", ".join(n for _, n, _ in sem["properties"]))
         if new:
@@ -2412,10 +2429,12 @@ def validate_generated_term(parts, cv_index, proposed_name=None):
         add("ok", "4.1 Value concept",
             f"has_value_concept {parts['value_concept'][0]} "
             f"! {parts['value_concept'][1]}")
-    else:
+    elif STATISTIC_WORD_RE.search(
+        (parts.get("def") or "") + " " + (parts.get("name") or "")
+    ):
         add("warning", "4.1 Value concept",
-            "has_value_concept is RECOMMENDED for full semantic integration "
-            "(for example STATO:0000401 sample mean).")
+            "The metric reports a statistic, has_value_concept is RECOMMENDED "
+            "to name it (for example STATO:0000401 sample mean).")
 
     return checks
 
@@ -2652,6 +2671,17 @@ def build_classification_prompt_section():
         "  VALUE CONCEPT list (e.g. MS:1000086 full width at half-maximum),",
         "  otherwise leave id empty and give the name. Example: entity",
         "  'chromatographic peak', property 'full width at half-maximum'.",
+        "  Entities and properties become SHARED supporting terms reused by",
+        "  many metrics, so name them like vocabulary entries, not like a",
+        "  definition: a short generic noun phrase of one to three words,",
+        "  singular, with no run, acquisition or experiment context, no",
+        "  statistic, no unit and no 'count', 'number' or 'fraction' (those",
+        "  belong to the value). Good: entity 'pixel coordinate', 'precursor",
+        "  ion', 'MS2 spectrum', 'identified peptide', 'reference ion';",
+        "  property 'multiplicity', 'charge state', 'mass error', 'intensity',",
+        "  'co-isolation', 'enzymatic specificity'. Bad: 'pixel coordinates in",
+        "  an imaging acquisition', 'duplication count', 'median mass error'.",
+        "  Reuse the name an existing term already uses whenever one fits.",
         "",
         "  is_composite: true when the metric combines several QC observations",
         "  or properties into one score (outlier scores, PCA distance, LoOP).",
