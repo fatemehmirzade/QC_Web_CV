@@ -4751,4 +4751,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()streamlit run streamlit/app.py --server.enableCORS false --server.enableXsrfProtection false
+    main()
