@@ -31,6 +31,8 @@ API_TIMEOUT = 120
 MAX_REQUESTS_PER_SESSION = 20
 LLM_MODEL = "gpt-5.4"
 MAX_COMPLETION_TOKENS = 16000
+#reasoning models spend most of their time thinking, low is enough for this task
+REASONING_EFFORT = "low"
 
 #the CV comes from the psi-ms-cv
 OBO_BLOB_URL = "https://github.com/HUPO-PSI/psi-ms-CV/blob/master/psi-ms.obo"
@@ -47,7 +49,7 @@ CV_CACHE_DIR = os.path.join(SCRIPT_DIR, ".psi_ms_cv_cache")
 CV_CACHE_TTL = 24 * 3600
 CV_DOWNLOAD_TIMEOUT = 90
 CV_API_TIMEOUT = 20
-APP_VERSION = "3.2"
+APP_VERSION = "4.1"
 USER_AGENT = f"psi-ms-qc-metric-proposal-analyzer/{APP_VERSION}"
 
 LOCAL_OBO_FALLBACK = os.path.join(SCRIPT_DIR, "psi-ms.obo")
@@ -132,143 +134,169 @@ MS_ABBREVIATIONS = {
     "bqc": "BQC", "tqc": "TQC", "cv": "CV", "lod": "LOD", "loq": "LOQ",
 }
 
-CLASSIFICATION_SCHEMA = {
-    "analytical_dimension": {
-        "label": "Analytical dimension",
-        "predicate": "is_a",
-        "description": "What type of QC metric this is (the metric's place in the taxonomy).",
-        "values": {
-            "acquisition coverage metric": "How comprehensively data were collected (scan counts, sampling density, number of spectra, MS1 scan window m/z limits, configured acquisition ranges).",
-            "mass accuracy metric": "Deviation between observed and theoretical m/z.",
-            "intensity stability metric": "Variation of signal intensity over time.",
-            "chromatographic performance metric": "Separation performance (peak width, symmetry, RT reproducibility).",
-            "ionization quality metric": "Properties of the precursor ion population (charge-state distribution, adducts).",
-            "ion mobility metric": "IMS resolution, drift-time/CCS accuracy and reproducibility.",
-            "spectral quality metric": "Quality of individual spectra (peak density, S/N, completeness, entropy).",
-            "fragmentation efficiency metric": "Effectiveness of precursor fragmentation to produce interpretable spectra.",
-            "isolation purity metric": "MS2 precursor isolation selectivity, co-isolation of interfering species, or MS2 isolation window configuration (isolation window width, isolation target m/z, isolation boundaries). NOT for MS1 scan window limits, those are acquisition coverage.",
-            "identification confidence metric": "Reliability of identifications (FDR, ID rate).",
-            "quantification precision metric": "Reproducibility or variability of quantitative results (CV across replicates, response curve linearity, signal-to-blank ratio).",
-            "contamination metric": "Unwanted signal from contaminants, carryover, or background.",
-            "instrument operational performance metric": "General instrument health (vacuum, detector voltage, temperature).",
-            "missingness/completeness metric": "Data absence or completeness across features, runs, or studies.",
+#semantic-first categorization (QC metrics categorization document). one
+#semantic parent through is_a, everything else as typed relationships
+SEMANTIC_FAMILIES = {
+    "sample and material quality metric": {
+        "label": "1. Sample and material quality",
+        "definition": "Composition, preparation and recovery of the analyzed material.",
+        "subcategories": {
+            "sample composition and purity metric": ("Sample composition/purity", "Presence of intended and unintended constituents in the sample (contaminants, carryover, polymers, keratins)."),
+            "preparation outcome metric": ("Preparation outcomes", "Result of preparation steps such as digestion or labeling (missed cleavages, labeling efficiency), even when computed from identifications."),
+            "material recovery and efficiency metric": ("Material recovery/efficiency", "Yield of material through handling and preparation."),
         },
     },
-    "workflow_stage": {
-        "label": "Workflow stage",
-        "predicate": "part_of_workflow_stage",
-        "description": (
-            "Where in the experimental/computational pipeline the measured "
-            "QUANTITY originates. This is about what physical or computational "
-            "process generates the quantity, NOT about what input data is "
-            "required to compute it."
-        ),
-        "values": {
-            "sample preparation stage": "The quantity describes sample handling, labeling, digestion, or storage quality.",
-            "chromatography stage": "The quantity describes LC separation performance (peak width, RT).",
-            "ionization stage": "The quantity describes ion generation and charge distribution.",
-            "ion mobility separation stage": "The quantity describes gas-phase separation device performance.",
-            "mass spectrometry acquisition stage": "The quantity describes scanning, detection, or data acquisition (general, use when MS1/MS2 is ambiguous).",
-            "MS1 acquisition stage": "The quantity is a property of MS1 data (precursor m/z, MS1 intensity, MS1 scans). Use this even if identification results are needed as a filter.",
-            "MS2 acquisition stage": "The quantity is a property of MS2 data (fragment ions, MS2 spectra, isolation windows). Use this even if identification results are needed as a filter.",
-            "MSn acquisition stage": "The quantity is a property of higher-order fragmentation (MS3, etc.).",
-            "instrument performance monitoring stage": "The quantity describes general instrument health and stability.",
-            "instrument calibration stage": "The quantity is derived from calibration routines, response curves, or control samples.",
-            "data preprocessing stage": "The quantity describes baseline correction, noise removal, or peak picking.",
-            "identification stage": "The quantity is ITSELF an identification quality measure (FDR, ID rate, PSM count). Not for metrics that merely use IDs as a filter.",
-            "quantification stage": "The quantity is ITSELF a quantitative accuracy or precision measure (CV of concentrations, ratio reproducibility).",
-            "integration stage": "The quantity describes alignment, normalization, or data integration across runs.",
-            "environmental condition monitoring": "The quantity describes lab temperature, humidity, power fluctuations.",
+    "instrument and environmental condition metric": {
+        "label": "2. Instrument and environmental conditions",
+        "definition": "Instrument state and the laboratory environment during acquisition.",
+        "subcategories": {
+            "instrument operating condition metric": ("Instrument operating conditions", "Physical operating state of the instrument (vacuum pressure, detector voltage, source temperature)."),
+            "environmental condition metric": ("Environmental conditions", "Conditions around the instrument that can indirectly affect results (laboratory temperature, humidity)."),
         },
     },
-    "data_dependency": {
-        "label": "Information dependency",
-        "predicate": "depends_on_data_type",
-        "description": (
-            "What type of input data the metric requires to be computed. "
-            "This is separate from workflow_stage: a metric can measure an "
-            "MS1 quantity (workflow_stage = MS1 acquisition stage) while "
-            "requiring identification results as a filter "
-            "(data_dependency = identification results)."
-        ),
-        "values": {
-            "raw acquisition data": "Calculated directly from raw MS data without identifications or quantification.",
-            "deconvoluted data": "Based on processed spectra or peak lists after deconvolution/centroiding, but before identification.",
-            "identification results": "Depends on identified peptides, compounds, or spectra (even if only as a filter).",
-            "quantification results": "Derived from quantitative data matrices.",
-            "hybrid": "Combines multiple data types (e.g. identification and quantification).",
-            "reference data": "Requires comparison to external standards or reference files (iRT peptides, calibration standards, procedural blanks, pooled QC samples).",
+    "acquisition and sampling metric": {
+        "label": "3. Acquisition and sampling",
+        "definition": "Which events were acquired, how often and with which settings.",
+        "subcategories": {
+            "acquisition coverage metric": ("Acquisition coverage", "Number and extent of acquisition events (number of MS1 or MS2 spectra, acquired m/z range)."),
+            "acquisition timing and frequency metric": ("Acquisition timing/frequency", "Rate and regularity of acquisition events (scan rate, duty cycle, MS2 per MS1)."),
+            "selection and scan configuration metric": ("Selection/scan configuration", "Settings that select which ions or ranges are acquired (scan window limits, isolation window width and target m/z)."),
+            "spatial sampling metric": ("Spatial sampling", "Positions sampled in spatially resolved experiments (number of pixels, raster step)."),
         },
     },
-    "measurement_scope": {
-        "label": "Measurement scope",
-        "predicate": "has_measurement_scope",
-        "description": (
-            "At what aggregation level the metric summarizes data. "
-            "TIE-BREAK FOR TABLES: the scope of a table is the scope of ONE "
-            "ROW, not the scope of the input it was computed from. A table "
-            "with one row per feature is feature level even when each row "
-            "was computed across many runs (say so with the "
-            "'multiple runs based metric' category instead). A table with "
-            "one row per run is run level, one row per spectrum is spectrum "
-            "level. Use batch level or study level ONLY when the metric "
-            "reports a single aggregate for the whole batch or study."
-        ),
-        "values": {
-            "spectrum level": "Per-spectrum metrics (one value per spectrum).",
-            "pixel/voxel level": "Per-pixel metrics in imaging or spatial omics.",
-            "feature level": "Per feature (peptide, compound, lipid, or chromatographic peak).",
-            "run level": "Aggregated per LC-MS run (single summary value per run).",
-            "batch level": "Aggregated across multiple related runs.",
-            "study level": "Aggregated across an entire experiment or project.",
+    "separation performance metric": {
+        "label": "4. Separation performance",
+        "definition": "Separation of analytes before mass analysis in the liquid or gas phase (chromatography, electrophoresis, ion mobility).",
+        "subcategories": {
+            "retention and migration behavior metric": ("Retention/migration behavior", "Position of analytes along the separation dimension (RT deviation, drift time or CCS deviation)."),
+            "separation peak characteristic metric": ("Separation peak characteristics", "Shape and width of separation peaks (FWHM, tailing, asymmetry)."),
+            "separation resolution and reproducibility metric": ("Resolution/reproducibility", "Ability to resolve analytes and repeat their positions (mobility resolving power, RT reproducibility across runs)."),
         },
     },
-    "acquisition_mode": {
-        "label": "Acquisition strategy",
-        "predicate": "applies_to_acquisition_mode",
-        "description": "Which acquisition mode or instrument configuration the metric is relevant for.",
-        "values": {
-            "acquisition mode independent": "Valid for any acquisition method (DDA, DIA, targeted, etc.).",
-            "data-dependent acquisition (DDA)": "Specific to stochastic precursor selection workflows.",
-            "data-independent acquisition (DIA)": "For window-based fragmentation strategies (SWATH, etc.).",
-            "targeted acquisition": "For SRM, PRM, MRM, or other targeted workflows.",
-            "ion-mobility-coupled metric": "Derived from acquisition methods including ion mobility separation.",
-            "imaging acquisition": "For spatially resolved MS (MALDI, DESI, SIMS).",
-            "other specialized mode": "Advanced or hybrid modes (BoxCar, MSn, multiplexed scanning).",
-            "Orbitrap-specific": "Only applicable to Orbitrap instruments.",
-            "TOF-specific": "Relevant to time-of-flight instruments.",
-            "ion-trap-specific": "Specific to trap-based systems.",
-            "other platform-specific": "For quadrupoles, FT-ICR, or hybrid systems.",
+    "ion population and manipulation metric": {
+        "label": "5. Ion population and manipulation",
+        "definition": "The ions formed and what is done to them before detection.",
+        "subcategories": {
+            "ion population characteristic metric": ("Ion population characteristics", "Charge state, adducts and related properties of the ion population."),
+            "ion accumulation and transmission metric": ("Accumulation/transmission", "Filling, accumulation and transmission of ions (fill time, injection time)."),
+            "isolation interference metric": ("Isolation interference", "Selectivity of precursor isolation and co-isolation of other species (precursor purity, co-isolation fraction)."),
+            "fragmentation behavior metric": ("Fragmentation behavior", "Effectiveness of precursor fragmentation."),
         },
     },
-    "quality_directionality": {
-        "label": "Quality interpretation",
-        "predicate": "has_quality_directionality",
-        "description": (
-            "How the metric's numeric value relates to overall data quality. "
-            "Choose based on the metric's direct relationship to quality."
-        ),
-        "values": {
-            "higher is better": "Increasing values always indicate improved quality (identification rate, purity fraction, coverage, signal-to-noise, signal-to-blank, coefficient of determination).",
-            "lower is better": "Decreasing values always indicate improved quality (FDR, absolute mass error, noise level, contamination fraction, coefficient of variation, number of empty scans).",
-            "context dependent": "Interpretation genuinely varies by experimental design or method, there is no single direction that is universally better (charge-state fractions, peak density, spectral entropy, regression slope).",
-            "target range": "Optimal quality corresponds to a specific value or interval, with deviations in either direction being bad (signed mass deviation centered on 0 ppm, temperature, regression intercept centered on 0).",
-            "categorical": "Quality expressed as discrete categories (pass/fail, OK/warning/error).",
-            "trend": "Intended for temporal monitoring and drift detection rather than direct ranking (instrument drift over time, long-term TIC trend).",
+    "mass measurement performance metric": {
+        "label": "6. Mass measurement performance",
+        "definition": "How accurately, precisely and finely the instrument measures m/z.",
+        "subcategories": {
+            "mass accuracy and bias metric": ("Mass accuracy/bias", "Deviation of observed from theoretical or reference m/z."),
+            "mass precision and stability metric": ("Precision/stability", "Spread and drift of mass measurements."),
+            "mass resolving power metric": ("Mass resolving power", "Ability to separate neighboring m/z values."),
         },
     },
-    "metric_value_type": {
-        "label": "Metric value type",
-        "predicate": "has_value_type",
-        "description": "The structural format of the metric's reported value(s) in mzQC (see mzQC spec section 7).",
-        "values": {
-            "single value": "A single numeric, string, or boolean value. has_units is REQUIRED.",
-            "n-tuple": "An ordered JSON array of values of the same type AND the same unit (quantiles, min/max pairs, quartile fractions). has_units is REQUIRED and uniform.",
-            "table": "A JSON object of named columns, all of equal length; each column carries its own unit through its own CV term. has_column is REQUIRED, has_units MUST NOT be given on the table itself.",
-            "matrix": "A JSON array of arrays of uniform length and uniform type. has_units is REQUIRED and uniform.",
+    "signal and spectral characteristic metric": {
+        "label": "7. Signal and spectral characteristics",
+        "definition": "Measured intensities, noise and the content of spectra.",
+        "subcategories": {
+            "intensity and response metric": ("Intensity/response", "Magnitude of measured signal (TIC area, precursor intensity)."),
+            "noise and sensitivity metric": ("Noise/sensitivity", "Signal relative to noise and detection limits (S/N, LOD)."),
+            "spectral peak characteristic metric": ("Spectral peak characteristics", "Number and distribution of peaks in spectra (peak density, spectral entropy)."),
+            "signal stability metric": ("Signal stability", "Variation of signal over time within a run (TIC stability, jumps and falls)."),
+        },
+    },
+    "feature detection and characterization metric": {
+        "label": "8. Feature detection and characterization",
+        "definition": "Which features or molecules were detected, identified and annotated and with what confidence.",
+        "subcategories": {
+            "feature detection and coverage metric": ("Feature detection/coverage", "Detection of expected or observed features (targeted detection, number of features)."),
+            "molecular identification metric": ("Molecular identification", "Molecules identified from the data (identified proteins, peptides, compounds, identification rate)."),
+            "identification confidence metric": ("Identification confidence", "Reliability of identifications (FDR, score distributions)."),
+            "structural annotation metric": ("Structural annotation", "Annotation of structure beyond identity (proteoforms, PTM localisation)."),
+        },
+    },
+    "quantification performance metric": {
+        "label": "9. Quantification performance",
+        "definition": "Accuracy, precision and calibration of quantitative results.",
+        "subcategories": {
+            "quantitative accuracy and bias metric": ("Quantitative accuracy/bias", "Deviation of measured from expected quantities (reference concentration bias, isotope ratio bias)."),
+            "quantitative precision and reproducibility metric": ("Precision/reproducibility", "Variability of repeated quantitative measurements (abundance CV)."),
+            "linearity and dynamic response metric": ("Linearity/dynamic response", "Response across a concentration range (calibration curve linearity, dynamic range)."),
+            "normalization effect metric": ("Normalization effects", "Effect of normalization on quantitative values."),
+        },
+    },
+    "data integrity and consistency metric": {
+        "label": "10. Data integrity and consistency",
+        "definition": "Completeness, structural validity and agreement of data within and across runs.",
+        "subcategories": {
+            "completeness and missingness metric": ("Completeness/missingness", "Absence or completeness of values across features, runs or studies."),
+            "structural integrity metric": ("Structural integrity", "Internal validity of the data structure (duplicate spatial coordinates, malformed records)."),
+            "cross-run concordance metric": ("Cross-run concordance", "Agreement of results between runs (identification overlap, correlation between runs)."),
+            "multivariate anomaly metric": ("Multivariate anomalies", "Deviation of a run or sample from the multivariate distribution of its set (PCA distance, LoOP outlier score)."),
         },
     },
 }
+
+SUBCATEGORY_TO_FAMILY = {
+    sub: fam
+    for fam, info in SEMANTIC_FAMILIES.items()
+    for sub in info["subcategories"]
+}
+
+INPUT_DATA_CLASSES = {
+    "raw acquisition data": "Spectra and chromatograms as acquired, no identification or quantification needed.",
+    "deconvoluted data": "Processed spectra or peak lists after deconvolution or centroiding, before identification.",
+    "chromatographic feature data": "Detected chromatographic or mobility features (XICs, peaks, feature tables).",
+    "spatial data": "Pixel or position coordinates of a spatially resolved experiment.",
+    "precursor metadata": "Precursor selection information (charge, isolation window, selected m/z).",
+    "identification results": "Identified PSMs, peptides, proteins or compounds, also when used only as a filter.",
+    "quantification results": "Quantitative values (abundances, concentrations, ratios).",
+    "reference data": "External standards or declared references (reference m/z, iRT peptides, spiked standards, expected concentrations, blanks).",
+    "multiple comparable QC observations": "QC values or results of several comparable runs or samples, combined into one value.",
+}
+
+INPUT_DATA_ALIASES = {
+    "raw data": "raw acquisition data",
+    "raw ms data": "raw acquisition data",
+    "spectra": "raw acquisition data",
+    "peak lists": "deconvoluted data",
+    "processed spectra": "deconvoluted data",
+    "feature data": "chromatographic feature data",
+    "xic data": "chromatographic feature data",
+    "imaging data": "spatial data",
+    "pixel coordinates": "spatial data",
+    "precursor information": "precursor metadata",
+    "identifications": "identification results",
+    "identification data": "identification results",
+    "psms": "identification results",
+    "quantification data": "quantification results",
+    "quantitative data": "quantification results",
+    "reference": "reference data",
+    "reference standards": "reference data",
+    "multiple runs": "multiple comparable QC observations",
+    "multiple comparable qc observations or runs": "multiple comparable QC observations",
+    "qc observations": "multiple comparable QC observations",
+}
+
+APPLICABILITY_CONTEXTS = {
+    "imaging": "Only meaningful for spatially resolved acquisitions (a metric over pixel coordinates).",
+    "ion mobility": "Only meaningful when an ion mobility separation is coupled.",
+    "chromatographic or electrophoretic separation": "Needs a separation before mass analysis (retention or migration based metrics).",
+    "tandem mass spectrometry": "Needs fragmentation spectra.",
+    "data-independent acquisition": "Defined only for DIA window schemes.",
+    "data-dependent acquisition": "Defined only for data-dependent precursor selection.",
+    "targeted acquisition": "Defined only for SRM, PRM or other targeted assays.",
+}
+
+MAX_APPLICABILITY_CONSTRAINTS = 2
+
+SEMANTIC_RESULT_KEYS = (
+    "semantic_family", "semantic_parent", "is_composite", "measures_entity",
+    "measures_property", "requires_input_data", "statistical_summary",
+    "applicability_constraints", "metric_value_type",
+    "categorization_rationale",
+)
+
+ID_INPUT = "identification results"
+MULTI_RUN_INPUT = "multiple comparable QC observations"
+STATO_PLACEHOLDER = "STATO:XXXXXXX"
 
 #fallbacks
 FALLBACK_VTYPE_NAME_TO_ID = {
@@ -1747,6 +1775,375 @@ def generate_new_column_blocks(parts, cv_index):
     return blocks
 
 
+#semantic-first categorization: resolution, OBO block, validation
+
+CONTEXT_ALIASES = {
+    "spatial": "imaging", "mass spectrometry imaging": "imaging",
+    "msi": "imaging", "imaging ms": "imaging", "imaging acquisition": "imaging",
+    "maldi imaging": "imaging", "spatial mass spectrometry": "imaging",
+    "ims": "ion mobility", "ion mobility spectrometry": "ion mobility",
+    "ion-mobility-coupled metric": "ion mobility",
+    "ion mobility separation": "ion mobility",
+    "lc": "chromatographic or electrophoretic separation",
+    "chromatography": "chromatographic or electrophoretic separation",
+    "liquid chromatography": "chromatographic or electrophoretic separation",
+    "gas chromatography": "chromatographic or electrophoretic separation",
+    "separation": "chromatographic or electrophoretic separation",
+    "capillary electrophoresis": "chromatographic or electrophoretic separation",
+    "ms2": "tandem mass spectrometry", "ms/ms": "tandem mass spectrometry",
+    "msms": "tandem mass spectrometry",
+    "fragmentation": "tandem mass spectrometry",
+    "dia": "data-independent acquisition",
+    "data-independent acquisition (dia)": "data-independent acquisition",
+    "dda": "data-dependent acquisition",
+    "data-dependent acquisition (dda)": "data-dependent acquisition",
+    "srm": "targeted acquisition", "prm": "targeted acquisition",
+    "mrm": "targeted acquisition", "targeted": "targeted acquisition",
+}
+
+STATISTIC_WORD_RE = re.compile(
+    r"\b(mean|median|quantiles?|quartiles?|percentiles?|standard deviation|"
+    r"sigma|coefficient of variation|variance|range)\b",
+    re.IGNORECASE,
+)
+
+QUALITY_DIRECTION_RE = re.compile(
+    r"(higher (values )?(is|are) better|lower (values )?(is|are) better|"
+    r"\bthreshold\b|should (stay|be) (below|above))",
+    re.IGNORECASE,
+)
+
+
+def _semantic_key(text):
+    t = re.sub(r"^\s*\d+\s*[.)]\s*", "", str(text or "").lower())
+    words = re.findall(r"[a-z0-9]+", t)
+    words = [w for w in words if w not in ("metric", "metrics", "and", "the", "of")]
+    words = [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words]
+    return " ".join(words)
+
+
+def _build_semantic_lookup():
+    lookup = {}
+    for fam, info in SEMANTIC_FAMILIES.items():
+        lookup.setdefault(_semantic_key(fam), ("family", fam))
+        lookup.setdefault(_semantic_key(info["label"]), ("family", fam))
+        for sub, (label, _) in info["subcategories"].items():
+            lookup.setdefault(_semantic_key(sub), ("subcategory", sub))
+            lookup.setdefault(_semantic_key(label), ("subcategory", sub))
+    return lookup
+
+
+SEMANTIC_LOOKUP = _build_semantic_lookup()
+
+
+def resolve_semantic_parent(parent, family=None):
+    """returns (family, parent, parent_is_family). the subcategory decides the
+    family, a family alone is accepted but flagged as not the most specific"""
+    for value in (parent, family):
+        hit = SEMANTIC_LOOKUP.get(_semantic_key(value)) if value else None
+        if not hit:
+            continue
+        kind, name = hit
+        if kind == "subcategory":
+            return SUBCATEGORY_TO_FAMILY[name], name, False
+        return name, name, True
+    return None, None, False
+
+
+def resolve_input_class(value):
+    text = str(_split_ref(value)[1] or _split_ref(value)[0] or "").strip()
+    lower = text.lower()
+    for name in INPUT_DATA_CLASSES:
+        if lower == name.lower():
+            return name
+    return INPUT_DATA_ALIASES.get(lower)
+
+
+def resolve_context(value):
+    lower = str(_split_ref(value)[1] or value or "").strip().lower()
+    for name in APPLICABILITY_CONTEXTS:
+        if lower == name:
+            return name
+    return CONTEXT_ALIASES.get(lower)
+
+
+def _as_list(value):
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        return [v for v in value if v]
+    return [value]
+
+
+def resolve_measured_ref(cv_index, ref):
+    """entity or property: an existing CV term when one is named exactly,
+    otherwise a placeholder that needs a new supporting term"""
+    ref = _as_ref(ref)
+    name = _sanitize_cv_text(ref.get("name"))
+    rid = (ref.get("id") or "").strip()
+    if rid or name:
+        cid, cname = resolve_value_concept(
+            cv_index, {"id": rid, "name": name}
+        )
+        kind = cv_index["term_kind"].get(cid)
+        if cid and kind not in (
+            "structural", "category", "column_model", "metric", "column_metric"
+        ):
+            return cid, cname, True
+    if not name:
+        return None
+    return NEW_TERM_PLACEHOLDER, name, False
+
+
+def resolve_statistic(cv_index, ref):
+    if not ref:
+        return None
+    ref = _as_ref(ref)
+    name = _sanitize_cv_text(ref.get("name"))
+    cid, cname = resolve_value_concept(
+        cv_index, {"id": (ref.get("id") or "").strip(), "name": name}
+    )
+    if cid and cid.startswith("STATO:"):
+        return cid, cname, True
+    if not name:
+        return None
+    return STATO_PLACEHOLDER, name, False
+
+
+def resolve_semantic_parts(result, cv_index):
+    family, parent, parent_is_family = resolve_semantic_parent(
+        result.get("semantic_parent"), result.get("semantic_family")
+    )
+    is_composite = bool(result.get("is_composite"))
+
+    def measured(key):
+        out, seen = [], set()
+        for ref in _as_list(result.get(key)):
+            r = resolve_measured_ref(cv_index, ref)
+            if r and (r[0], r[1].lower()) not in seen:
+                seen.add((r[0], r[1].lower()))
+                out.append(r)
+        return out
+
+    inputs, unknown_inputs = [], []
+    for v in _as_list(result.get("requires_input_data")):
+        name = resolve_input_class(v)
+        if name and name not in inputs:
+            inputs.append(name)
+        elif not name:
+            unknown_inputs.append(str(_split_ref(v)[1] or v))
+
+    constraints, dropped_constraints = [], []
+    for v in _as_list(result.get("applicability_constraints")):
+        name = resolve_context(v)
+        if name and name not in constraints:
+            constraints.append(name)
+        elif not name:
+            dropped_constraints.append(str(_split_ref(v)[1] or v))
+
+    return {
+        "family": family,
+        "parent": parent,
+        "parent_is_family": parent_is_family,
+        "raw_parent": result.get("semantic_parent"),
+        "is_composite": is_composite,
+        "entities": measured("measures_entity"),
+        "properties": measured("measures_property"),
+        "inputs": inputs,
+        "unknown_inputs": unknown_inputs,
+        "statistic": resolve_statistic(
+            cv_index, result.get("statistical_summary")
+        ),
+        "constraints": constraints,
+        "dropped_constraints": dropped_constraints,
+        "rationale": _sanitize_cv_text(result.get("categorization_rationale")),
+    }
+
+
+def parent_display(sem):
+    if not sem.get("parent"):
+        return "not determined"
+    fam = SEMANTIC_FAMILIES[sem["family"]]
+    if sem["parent_is_family"]:
+        return f"{fam['label']} (family only, no subcategory)"
+    label = fam["subcategories"][sem["parent"]][0]
+    return f"{fam['label']} > {label} ({sem['parent']})"
+
+
+def generate_semantic_obo_block(parts, sem, cv_index):
+    """the same term in the proposed semantic-first layout: one semantic
+    parent, typed relationships, no value structure parent and no
+    has_metric_category. MS:4000XXX marks accessions not assigned yet"""
+    lines = _header_lines(
+        NEW_TERM_PLACEHOLDER, parts["name"], parts["def"], parts["comment"],
+        cv_index.get("qc_subset"),
+    )
+    for sname, scope, xref in parts["synonyms"]:
+        lines.append(f'synonym: "{sname}" {scope} [{xref}]')
+    for x in parts["xrefs"]:
+        lines.append(f"xref: {x}")
+    if sem["parent"]:
+        lines.append(f"is_a: {NEW_TERM_PLACEHOLDER} ! {sem['parent']}")
+    for rid, rname, _ in sem["entities"]:
+        lines.append(f"relationship: measures_entity {rid} ! {rname}")
+    for rid, rname, _ in sem["properties"]:
+        lines.append(f"relationship: measures_property {rid} ! {rname}")
+    for name in sem["inputs"]:
+        lines.append(
+            f"relationship: requires_input_data {NEW_TERM_PLACEHOLDER} ! {name}"
+        )
+    if sem["statistic"]:
+        sid, sname, _ = sem["statistic"]
+        lines.append(f"relationship: has_statistical_summary {sid} ! {sname}")
+    if parts["value_type_id"]:
+        lines.append(
+            f"relationship: has_value_structure {parts['value_type_id']}"
+            f" ! {parts['value_type']}"
+        )
+    is_table = parts["value_type"] == "table"
+    if not is_table:
+        if parts["xsd_type"]:
+            lines.append(
+                f"relationship: has_value_type {parts['xsd_type']}"
+                f"{VALUE_TYPE_COMMENT}"
+            )
+        for uid, uname in parts["units"]:
+            lines.append(f"relationship: has_units {uid} ! {uname}")
+        stat_id = sem["statistic"][0] if sem["statistic"] else None
+        cid, cname = parts["value_concept"]
+        if cid and cid != stat_id:
+            lines.append(f"relationship: has_value_concept {cid} ! {cname}")
+    for cid, cname in parts["columns"]:
+        lines.append(f"relationship: has_column {cid} ! {cname}")
+    for nc in parts["new_columns"]:
+        if not nc["optional"]:
+            lines.append(
+                f"relationship: has_column {nc['placeholder_id']} ! {nc['name']}"
+            )
+    for cid, cname in parts["optional_columns"]:
+        lines.append(f"relationship: has_optional_column {cid} ! {cname}")
+    for nc in parts["new_columns"]:
+        if nc["optional"]:
+            lines.append(
+                f"relationship: has_optional_column {nc['placeholder_id']}"
+                f" ! {nc['name']}"
+            )
+    for name in sem["constraints"]:
+        lines.append(
+            "relationship: has_applicability_constraint "
+            f"{NEW_TERM_PLACEHOLDER} ! {name}"
+        )
+    for rid, rname in parts["relations"]:
+        lines.append(f"relationship: has_relation {rid} ! {rname}")
+    return "\n".join(lines)
+
+
+def validate_semantic_categorization(sem, parts, categories):
+    """the validation rules of the categorization document"""
+    checks = []
+
+    def add(level, rule, message):
+        checks.append({"level": level, "rule": rule, "message": message})
+
+    if not sem["parent"]:
+        add("error", "Categorization: semantic parent",
+            "No semantic parent could be matched to a metric family or "
+            "subcategory"
+            + (f" (the model wrote '{sem['raw_parent']}')"
+               if sem.get("raw_parent") else "") + ".")
+    elif sem["parent_is_family"]:
+        add("warning", "Categorization: semantic parent",
+            f"The parent is the family '{sem['parent']}'. It should be the "
+            "most specific subcategory that applies.")
+    else:
+        add("ok", "Categorization: semantic parent", parent_display(sem))
+
+    if sem["is_composite"]:
+        if sem["family"] and sem["family"] != "data integrity and consistency metric":
+            add("warning", "Categorization: composite metric",
+                "A composite or cross-run metric usually takes its parent from "
+                "data integrity and consistency, not from an instrumental "
+                "subsystem.")
+        if MULTI_RUN_INPUT not in sem["inputs"]:
+            add("warning", "Categorization: composite metric",
+                f"A composite metric should list '{MULTI_RUN_INPUT}' as input.")
+        add("ok", "Categorization: entity and property",
+            "Composite metric, no single entity or property is forced on it. "
+            "Document the combined properties as a column or field pattern in "
+            "the definition.")
+    elif not sem["entities"] or not sem["properties"]:
+        missing = [n for n, v in (("measures_entity", sem["entities"]),
+                                  ("measures_property", sem["properties"]))
+                   if not v]
+        add("error", "Categorization: entity and property",
+            "An atomic metric must have at least one measures_entity and one "
+            "measures_property, missing: " + ", ".join(missing) + ".")
+    else:
+        new = [n for _, n, ok in sem["entities"] + sem["properties"] if not ok]
+        msg = ("entity " + ", ".join(n for _, n, _ in sem["entities"])
+               + "; property " + ", ".join(n for _, n, _ in sem["properties"]))
+        if new:
+            msg += (". Not yet in the CV, would need a new supporting term: "
+                    + ", ".join(new))
+        add("ok", "Categorization: entity and property", msg + ".")
+
+    if not sem["inputs"]:
+        add("error", "Categorization: input data",
+            "At least one requires_input_data must be present.")
+    else:
+        add("ok", "Categorization: input data", ", ".join(sem["inputs"]))
+    if sem["unknown_inputs"]:
+        add("warning", "Categorization: input data",
+            "Dropped input classes that are not in the fixed list: "
+            + ", ".join(sem["unknown_inputs"]) + ".")
+
+    stat = sem["statistic"]
+    names_statistic = STATISTIC_WORD_RE.search(
+        (parts.get("def") or "") + " " + (parts.get("name") or "")
+    )
+    if stat and not stat[2]:
+        add("warning", "Categorization: statistical summary",
+            f"'{stat[1]}' is not in the CV's STATO list, look up its STATO "
+            f"accession and replace {STATO_PLACEHOLDER}.")
+    elif stat:
+        add("ok", "Categorization: statistical summary", f"{stat[0]} ! {stat[1]}")
+    elif names_statistic:
+        add("warning", "Categorization: statistical summary",
+            f"The name or definition names a statistic "
+            f"('{names_statistic.group(0)}') but no has_statistical_summary "
+            "was given.")
+
+    if len(sem["constraints"]) > MAX_APPLICABILITY_CONSTRAINTS:
+        add("warning", "Categorization: applicability",
+            f"{len(sem['constraints'])} applicability constraints. They are "
+            "for intrinsic restrictions only, not a checklist of tested modes.")
+    elif sem["constraints"]:
+        add("ok", "Categorization: applicability",
+            ", ".join(sem["constraints"]))
+    if sem["dropped_constraints"]:
+        add("warning", "Categorization: applicability",
+            "Dropped contexts that are not intrinsic restrictions: "
+            + ", ".join(sem["dropped_constraints"])
+            + ". Platform or tested-mode lists do not belong here.")
+
+    cat_names = {c[1] for c in categories}
+    if sem["inputs"]:
+        want = "ID based metric" if ID_INPUT in sem["inputs"] else "ID free metric"
+        if want not in cat_names:
+            add("error", "Categorization: ID consistency",
+                f"requires_input_data says '{want}' but the released-layout "
+                "categories say otherwise.")
+        else:
+            add("ok", "Categorization: ID consistency",
+                f"{want}, derived from the input data.")
+
+    if QUALITY_DIRECTION_RE.search(parts.get("def") or ""):
+        add("warning", "Categorization: quality interpretation",
+            "The definition states a quality direction or threshold. Quality "
+            "interpretation is kept outside the term, move it to the comment.")
+    return checks
+
+
 IDENTIFIER_NAME_RE = re.compile(
     r"\b(identifier|id|accession|name|key|label)\b", re.IGNORECASE
 )
@@ -2180,8 +2577,8 @@ def append_new_metric(result, proposed_name, proposed_desc, cv_meta):
         "suggested_synonyms": result.get("suggested_synonyms"),
         "suggested_xrefs": result.get("suggested_xrefs"),
     }
-    for dim_key in CLASSIFICATION_SCHEMA:
-        record[dim_key] = result.get(dim_key)
+    for key in SEMANTIC_RESULT_KEYS:
+        record[key] = result.get(key)
     record["suggested_categories"] = result.get("suggested_categories")
     record["suggested_units"] = result.get("suggested_units")
     record["suggested_value_concept"] = result.get("suggested_value_concept")
@@ -2225,55 +2622,89 @@ def persist_if_new(result, cv_meta):
 
 def build_classification_prompt_section():
     lines = [
-        "Each QC metric must be classified along seven independent "
-        "dimensions. For each dimension, choose exactly one value.",
+        "Categorize the metric with the semantic-first scheme. The is_a",
+        "parent says WHAT THE METRIC MEASURES and nothing else. Data source,",
+        "workflow stage, acquisition mode, instrument platform and value",
+        "structure are never part of the parent.",
+        "",
+        "  semantic_parent (JSON key \"semantic_parent\"): exactly ONE",
+        "  subcategory term name from the list below, the most specific one",
+        "  that fits. semantic_family is the family it belongs to.",
         "",
     ]
-    for i, (dim_key, dim_info) in enumerate(CLASSIFICATION_SCHEMA.items(), 1):
-        lines.append(
-            f"  Dimension {i} -- {dim_info['label']}"
-            f' (JSON key: "{dim_key}"):'
-        )
-        lines.append(f"  {dim_info['description']}")
-        for val_name, val_desc in dim_info["values"].items():
-            lines.append(f'    - "{val_name}": {val_desc}')
+    for fam, info in SEMANTIC_FAMILIES.items():
+        lines.append(f'  FAMILY "{fam}" ({info["label"]}): {info["definition"]}')
+        for sub, (label, desc) in info["subcategories"].items():
+            lines.append(f'    - "{sub}" [{label}]: {desc}')
         lines.append("")
     lines += [
-        "CRITICAL DISAMBIGUATION RULES:",
+        "  requires_input_data (JSON key \"requires_input_data\"): a list with",
+        "  ONE OR MORE of these classes, every kind of information needed to",
+        "  compute the metric. There is no 'hybrid' class, list each input:",
+    ]
+    for name, desc in INPUT_DATA_CLASSES.items():
+        lines.append(f'    - "{name}": {desc}')
+    lines += [
         "",
-        "  analytical_dimension -- decision rules:",
-        "    MS2 ISOLATION WINDOW (narrow window around precursor for",
-        "    fragmentation): isolation window width, isolation target m/z,",
-        '    isolation boundaries, precursor purity -> "isolation purity metric".',
-        "    MS1 SCAN WINDOW (full m/z range for survey scans): scan window",
-        "    upper/lower m/z limit, configured acquisition range, scan counts,",
-        '    sampling density, number of spectra -> "acquisition coverage metric".',
-        "    KEY DISTINCTION: 'scan window' describes the full survey m/z",
-        "    range (acquisition coverage). 'isolation window' describes the",
-        "    narrow precursor selection window for MS2 (isolation purity).",
-        "    These are DIFFERENT instrument settings -- do NOT confuse them.",
+        "  measures_entity / measures_property: the entity the metric directly",
+        "  characterizes and the property of that entity, as objects with id",
+        "  and name. Give an id ONLY when it is in the id_lookup_table or the",
+        "  VALUE CONCEPT list (e.g. MS:1000086 full width at half-maximum),",
+        "  otherwise leave id empty and give the name. Example: entity",
+        "  'chromatographic peak', property 'full width at half-maximum'.",
         "",
-        "  workflow_stage vs data_dependency -- these are INDEPENDENT:",
-        "    workflow_stage = where the MEASURED QUANTITY physically originates"
-        " in the pipeline.",
-        "    data_dependency = what INPUT DATA is needed to COMPUTE the metric.",
-        "    Example: 'precursor ppm deviation mean' measures MS1 mass accuracy "
-        "(workflow_stage = MS1 acquisition stage) but requires identification "
-        "results as a filter (data_dependency = identification results).",
-        "    Use 'identification stage' ONLY when the quantity itself is an "
-        "identification quality measure (FDR, ID rate, PSM count).",
-        "    Use 'quantification stage' ONLY when the quantity itself is a "
-        "quantitative accuracy/precision measure.",
+        "  is_composite: true when the metric combines several QC observations",
+        "  or properties into one score (outlier scores, PCA distance, LoOP).",
+        "  A composite metric gets NO artificial single entity or property",
+        "  (empty lists), its parent describes the dataset-level behaviour",
+        "  (usually a data integrity and consistency subcategory) and its",
+        "  inputs include 'multiple comparable QC observations'.",
         "",
-        "  quality_directionality -- decision rules:",
-        '    1. Purity, coverage, rate, completeness fraction where 1.0 = '
-        'perfect -> "higher is better".',
-        '    2. Error, deviation, contamination, bad event count, coefficient '
-        'of variation -> "lower is better".',
-        '    3. SIGNED deviation centered on a target (mass deviation where '
-        '0 ppm is ideal, temperature) -> "target range".',
-        '    4. "context dependent" ONLY when direction genuinely varies by '
-        "experimental design.",
+        "  statistical_summary: the statistic named by the definition (mean,",
+        "  median, quantiles, coefficient of variation ...) as an object with",
+        "  id and name, the id from the VALUE CONCEPT list when it is there,",
+        "  otherwise id empty. null when the definition names no statistic.",
+        "",
+        "  applicability_constraints: ONLY contexts outside which the metric",
+        "  cannot be computed or has no meaning, from this list. It is NOT a",
+        "  checklist of modes the metric was tested on. Most metrics have none:",
+    ]
+    for name, desc in APPLICABILITY_CONTEXTS.items():
+        lines.append(f'    - "{name}": {desc}')
+    lines += [
+        "",
+        "  metric_value_type: single value, n-tuple, table or matrix.",
+        "",
+        "  categorization_rationale: one sentence saying why this parent.",
+        "",
+        "DECISION RULES:",
+        "  - Classify by phenomenon, not by data source: missed cleavage",
+        "    fractions are computed from identifications but characterize",
+        "    digestion, so their parent is 'preparation outcome metric'.",
+        "  - Classify by phenomenon, not by MS modality: a new technology never",
+        "    needs a new family. Imaging, ion mobility and DIA metrics go to",
+        "    the family of what they measure, plus a constraint if intrinsic.",
+        "  - Settings that decide what is acquired (scan window limits,",
+        "    isolation window width or target m/z) -> 'selection and scan",
+        "    configuration metric'. Co-isolation and precursor purity ->",
+        "    'isolation interference metric'. Spectrum counts -> 'acquisition",
+        "    coverage metric'. Scan rate and duty cycle -> 'acquisition timing",
+        "    and frequency metric'.",
+        "  - Ion mobility separation (resolving power, drift time, CCS) is",
+        "    separation performance even though it acts on ions. Charge states",
+        "    and adducts are ion population characteristics.",
+        "  - Mass error -> 'mass accuracy and bias metric', its drift or spread",
+        "    -> 'mass precision and stability metric'.",
+        "  - Intensity variation over time within a run -> 'signal stability",
+        "    metric'. Variability of quantities across replicate runs ->",
+        "    'quantitative precision and reproducibility metric'. RT variability",
+        "    across runs -> 'separation resolution and reproducibility metric'.",
+        "  - Identification counts and rates -> 'molecular identification",
+        "    metric', FDR and score distributions -> 'identification confidence",
+        "    metric'.",
+        "  - Quality interpretation is NOT part of the categorization. Never",
+        "    state higher/lower is better or thresholds anywhere except the",
+        "    comment.",
         "",
     ]
     return "\n".join(lines)
@@ -2519,11 +2950,22 @@ def build_spec_rules_section(cv_index):
 
 def build_system_prompt(candidate_display_terms, total_count, active_count,
                         cv_index, cv_meta):
-    metrics_text = json.dumps(candidate_display_terms, indent=1)
+    metrics_text = json.dumps(candidate_display_terms, separators=(",", ":"))
     classification_section = build_classification_prompt_section()
     spec_section = build_spec_rules_section(cv_index)
-    dim_keys_example = ",\n".join(
-        f'  "{k}": "..."' for k in CLASSIFICATION_SCHEMA
+    dim_keys_example = (
+        '  "semantic_family": "mass measurement performance metric",\n'
+        '  "semantic_parent": "mass accuracy and bias metric",\n'
+        '  "is_composite": false,\n'
+        '  "measures_entity": [{"id": "", "name": "fragment ion"}],\n'
+        '  "measures_property": [{"id": "", "name": "mass error"}],\n'
+        '  "requires_input_data": ["identification results"],\n'
+        '  "statistical_summary": '
+        '{"id": "STATO:0000401", "name": "sample mean"},\n'
+        '  "applicability_constraints": ["tandem mass spectrometry"],\n'
+        '  "metric_value_type": "single value",\n'
+        '  "categorization_rationale": "The value is the deviation of '
+        'observed from theoretical fragment m/z, a mass accuracy property."'
     )
     non_metric_parent = (
         f"{cv_index['non_metric_parent_id']} ! "
@@ -2731,10 +3173,15 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
         "documentation URL. Use this when the user cites an external\n"
         "definition for terminology the CV does not define itself.\n",
 
-        "STEP 4 -- SEVEN-DIMENSION CLASSIFICATION:\n"
+        "STEP 4 -- SEMANTIC CATEGORIZATION:\n"
         + classification_section,
 
         "STEP 5 -- OBO VALUE FIELDS (follow <specification_rules> exactly):\n"
+        "These fields fill the term in the layout of the RELEASED CV, which\n"
+        "still uses has_metric_category. They MUST agree with Step 4: 'ID\n"
+        "based metric' exactly when requires_input_data contains\n"
+        "'identification results', and 'multiple runs based metric' whenever\n"
+        "it contains 'multiple comparable QC observations'.\n"
         "  - suggested_categories: names from the category list. ALWAYS\n"
         "    include exactly one of 'ID based metric' or 'ID free metric':\n"
         "    ID based if the metric needs identified peptides, compounds or\n"
@@ -3000,8 +3447,9 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
 
         "RESPONSE FORMAT -- ONLY valid JSON, no markdown fences:\n\n"
         + json_example + "\n\n"
-        "Use the EXACT string values for each dimension. Do not invent new "
-        "values.",
+        "Use the EXACT strings for semantic_family, semantic_parent,\n"
+        "requires_input_data and applicability_constraints. Do not invent\n"
+        "new values.",
     ]
 
     return "\n".join(prompt_parts)
@@ -3009,21 +3457,29 @@ def build_system_prompt(candidate_display_terms, total_count, active_count,
 
 #LLM call
 
+def _is_reasoning_model(model):
+    return model.startswith(("gpt-5", "o1", "o3", "o4"))
+
+
 def call_gpt(messages, api_key):
     client = OpenAI(api_key=api_key, timeout=API_TIMEOUT)
     kwargs = {
         "model": LLM_MODEL,
         "messages": messages,
         "max_completion_tokens": MAX_COMPLETION_TOKENS,
-        "temperature": 0,   
-        "seed": 42,
     }
+    #reasoning models reject temperature and seed, sending them cost a failed request every time
+    if _is_reasoning_model(LLM_MODEL):
+        kwargs["reasoning_effort"] = REASONING_EFFORT
+    else:
+        kwargs["temperature"] = 0
+        kwargs["seed"] = 42
     try:
         response = client.chat.completions.create(**kwargs)
     except BadRequestError as e:
-        logger.warning("Retrying without temperature/seed: %s", e)
-        kwargs.pop("temperature", None)
-        kwargs.pop("seed", None)
+        logger.warning("Retrying without optional parameters: %s", e)
+        for key in ("temperature", "seed", "reasoning_effort"):
+            kwargs.pop(key, None)
         try:
             response = client.chat.completions.create(**kwargs)
         except APITimeoutError:
@@ -3421,6 +3877,12 @@ def _stabilize_relations(result, candidate_display_terms, cv_index):
         cid, _ = resolve_value_concept(cv_index, concept)
         if cid:
             used_ids.add(cid)
+    for key in ("measures_entity", "measures_property"):
+        for ref in result.get(key) or []:
+            if isinstance(ref, dict) and ref.get("id") not in (
+                None, "", NEW_TERM_PLACEHOLDER
+            ):
+                used_ids.add(ref["id"])
 
     vendor_prefixes = [
         "ProteomeDiscoverer:", "MaxQuant:", "Mascot:", "SEQUEST:",
@@ -3485,6 +3947,82 @@ def _canonicalize_returned_names(result, candidate_display_terms, cv_index):
     return result
 
 
+def _enforce_semantic_categorization(result, cv_index):
+    """write the resolved categorization back in canonical form and make the
+    released-layout categories agree with requires_input_data"""
+    sem = resolve_semantic_parts(result, cv_index)
+    notes = []
+    if sem["parent"]:
+        model_family = result.get("semantic_family")
+        if (model_family and not sem["parent_is_family"]
+                and _semantic_key(model_family) != _semantic_key(sem["family"])):
+            notes.append(
+                f"family set to '{sem['family']}' because '{sem['parent']}' "
+                f"belongs to it, not to '{model_family}'"
+            )
+        result["semantic_family"] = sem["family"]
+        result["semantic_parent"] = sem["parent"]
+    if sem["is_composite"] and (sem["entities"] or sem["properties"]):
+        notes.append(
+            "entity and property were removed because a composite metric must "
+            "not be forced onto a single entity or property"
+        )
+        sem["entities"], sem["properties"] = [], []
+    result["measures_entity"] = [
+        {"id": i, "name": n} for i, n, _ in sem["entities"]
+    ]
+    result["measures_property"] = [
+        {"id": i, "name": n} for i, n, _ in sem["properties"]
+    ]
+    result["requires_input_data"] = sem["inputs"]
+    result["applicability_constraints"] = sem["constraints"]
+    result["statistical_summary"] = (
+        {"id": sem["statistic"][0], "name": sem["statistic"][1]}
+        if sem["statistic"] else None
+    )
+    if sem["unknown_inputs"]:
+        notes.append(
+            "dropped input classes outside the fixed list: "
+            + ", ".join(sem["unknown_inputs"])
+        )
+    if sem["dropped_constraints"]:
+        notes.append(
+            "dropped applicability constraints that are not intrinsic: "
+            + ", ".join(sem["dropped_constraints"])
+        )
+
+    if sem["inputs"]:
+        cats = []
+        for c in result.get("suggested_categories") or []:
+            cid, cname = resolve_category(cv_index, c)
+            cats.append(cname or (c.get("name") if isinstance(c, dict) else str(c)))
+        want_id = "ID based metric" if ID_INPUT in sem["inputs"] else "ID free metric"
+        if want_id not in cats:
+            notes.append(
+                f"category set to '{want_id}' to match requires_input_data"
+            )
+        cats = [want_id] + [c for c in cats if c not in ID_CATEGORY_NAMES]
+        if MULTI_RUN_INPUT in sem["inputs"] and "multiple runs based metric" not in cats:
+            notes.append(
+                "category set to 'multiple runs based metric' because the "
+                "metric combines multiple comparable QC observations"
+            )
+            cats = [
+                "multiple runs based metric" if c == "single run based metric"
+                else c for c in cats
+            ]
+            if "multiple runs based metric" not in cats:
+                cats.insert(1, "multiple runs based metric")
+        result["suggested_categories"] = cats
+
+    if notes:
+        result["verdict_summary"] = (
+            (result.get("verdict_summary") or "")
+            + " [Categorization: " + "; ".join(notes) + ".]"
+        )
+    return result
+
+
 def postprocess_result(result, candidate_raw, candidate_display, cv_index):
     if not isinstance(result, dict):
         return {}
@@ -3498,6 +4036,7 @@ def postprocess_result(result, candidate_raw, candidate_display, cv_index):
     result = _enforce_overlap_caps(result, cv_index)
     result = _fix_result_name_casing(result)
     result = _enforce_value_type_rules(result, cv_index)
+    result = _enforce_semantic_categorization(result, cv_index)
     result = _stabilize_relations(result, candidate_display, cv_index)
     result = _canonicalize_returned_names(result, candidate_display, cv_index)
     result = _sync_verdict(result)
@@ -3513,11 +4052,28 @@ def render_overlap_label(level):
     st.write(f"Overlap: **{level.upper()}**")
 
 
-def render_classification_card(result):
-    st.subheader("7-Dimension Classification")
-    for dim_key, dim_info in CLASSIFICATION_SCHEMA.items():
-        val = result.get(dim_key, "") or "not determined"
-        st.write(f"**{dim_info['label']}:** {val}")
+def render_classification_card(result, sem):
+    st.subheader("Semantic categorization")
+    st.caption(
+        "Semantic-first scheme: one parent chosen by what the metric "
+        "measures, everything else as typed relationships. Quality "
+        "interpretation is not part of the term."
+    )
+    stat = sem["statistic"]
+    rows = [
+        ("Semantic parent", parent_display(sem)),
+        ("Composite metric", "yes" if sem["is_composite"] else "no"),
+        ("Measured entity", ", ".join(n for _, n, _ in sem["entities"]) or "none"),
+        ("Measured property", ", ".join(n for _, n, _ in sem["properties"]) or "none"),
+        ("Required input data", ", ".join(sem["inputs"]) or "none"),
+        ("Statistical summary", f"{stat[1]} ({stat[0]})" if stat else "none"),
+        ("Value structure", result.get("metric_value_type") or "not determined"),
+        ("Applicability constraints", ", ".join(sem["constraints"]) or "none, applies to any MS context"),
+    ]
+    for label, value in rows:
+        st.write(f"**{label}:** {value}")
+    if sem["rationale"]:
+        st.caption(sem["rationale"])
 
 
 def render_compliance_card(checks):
@@ -3582,8 +4138,15 @@ def render_sidebar(display_terms, active_count, api_key, cv_meta, cv_index):
         f"{len(cv_index['column_model_ids'])}"
     )
     st.sidebar.write(f"Column terms: {len(cv_index['used_column_id_to_name'])}")
-    st.sidebar.write("Classification: 7 dimensions")
-    st.sidebar.write(f"Model: {LLM_MODEL}")
+    st.sidebar.write(
+        f"Categorization: semantic-first, {len(SEMANTIC_FAMILIES)} families, "
+        f"{len(SUBCATEGORY_TO_FAMILY)} subcategories"
+    )
+    st.sidebar.write(
+        f"Model: {LLM_MODEL}"
+        + (f", reasoning effort {REASONING_EFFORT}"
+           if _is_reasoning_model(LLM_MODEL) else "")
+    )
     if st.sidebar.button("Re-download psi-ms.obo"):
         st.session_state.cv_refresh_token += 1
         st.cache_data.clear()
@@ -3609,9 +4172,12 @@ def render_accepted_sidebar():
             with st.sidebar.expander(
                 f"{i}. {m.get('suggested_name', 'unnamed')}"
             ):
-                ad = m.get("analytical_dimension")
-                if ad:
-                    st.write(f"**Analytical dim:** {ad}")
+                sp = m.get("semantic_parent")
+                if sp:
+                    st.write(f"**Semantic parent:** {sp}")
+                inputs = m.get("requires_input_data") or []
+                if inputs:
+                    st.write(f"**Inputs:** {', '.join(inputs)}")
                 vt = m.get("metric_value_type", "N/A")
                 st.write(f"**Value type:** {vt}")
                 lvl = m.get("max_overlap_level") or "none"
@@ -3709,21 +4275,32 @@ def render_results(result, raw_terms, cv_index):
         )
         st.write(result["suggested_consolidation"])
 
-    has_dims = any(result.get(k) for k in CLASSIFICATION_SCHEMA)
-    if has_dims:
+    sem = resolve_semantic_parts(result, cv_index)
+    if any(result.get(k) for k in SEMANTIC_RESULT_KEYS):
         st.markdown("---")
-        render_classification_card(result)
+        render_classification_card(result, sem)
 
     if result.get("suggested_name"):
         obo_block, parts = generate_obo_block(result, cv_index)
+        semantic_block = generate_semantic_obo_block(parts, sem, cv_index)
         column_blocks = generate_new_column_blocks(parts, cv_index)
         checks = validate_generated_term(
             parts, cv_index, st.session_state.get("proposed_name", "")
+        )
+        checks += validate_semantic_categorization(
+            sem, parts, parts["categories"]
         )
         resolution_note = (
             "Every accession below was resolved against the downloaded "
             "psi-ms.obo, unresolvable ones were dropped and are listed in "
             "the compliance report."
+        )
+        semantic_note = (
+            "The same term in the semantic-first layout of the categorization "
+            "document. This layout is not in the released CV yet, so use the "
+            "released-layout block for a term request today. MS:4000XXX marks "
+            "accessions that do not exist yet (subcategories, input classes, "
+            "new entities or properties)."
         )
         mzqc_note = (
             "How the metric would appear in the qualityMetrics array "
@@ -3733,10 +4310,14 @@ def render_results(result, raw_terms, cv_index):
         )
         st.markdown("---")
         if is_new_metric:
-            st.subheader("Generated OBO Entry")
+            st.subheader("Generated OBO Entry (released CV layout)")
             st.caption(resolution_note)
             st.code(obo_block, language=None)
             _render_new_column_blocks(column_blocks)
+            st.markdown("---")
+            st.subheader("Semantic-first layout (proposed)")
+            st.caption(semantic_note)
+            st.code(semantic_block, language=None)
             st.markdown("---")
             st.subheader("mzQC qualityMetric example")
             st.caption(mzqc_note)
@@ -3752,6 +4333,8 @@ def render_results(result, raw_terms, cv_index):
                 st.caption(resolution_note)
                 st.code(obo_block, language=None)
                 _render_new_column_blocks(column_blocks)
+                st.caption(semantic_note)
+                st.code(semantic_block, language=None)
                 st.caption(mzqc_note)
                 st.code(
                     generate_mzqc_snippet(parts, cv_index), language="json"
@@ -4097,6 +4680,7 @@ def main():
         st.session_state.proposed_desc = proposed_desc
         st.session_state.save_status = None
 
+        t_start = time.time()
         with st.spinner("Retrieving relevant terms ..."):
             candidate_raw = retrieve_relevant_terms(
                 proposed_name, proposed_desc, retrieval_terms, G,
@@ -4127,6 +4711,7 @@ def main():
             },
         ]
 
+        t_model = time.time()
         with st.spinner(f"Analyzing with {LLM_MODEL} ..."):
             result, error = call_gpt(
                 st.session_state.messages, api_key
@@ -4136,6 +4721,11 @@ def main():
                 return
 
             st.session_state.request_count += 1
+            st.session_state.timing = (
+                f"Retrieval {t_model - t_start:.1f} s, {LLM_MODEL} "
+                f"{time.time() - t_model:.1f} s, prompt "
+                f"{len(system_prompt) // 4000}k tokens (approx.)"
+            )
 
             result = postprocess_result(
                 result, candidate_raw, candidate_display, cv_index
@@ -4154,9 +4744,11 @@ def main():
         render_vocabulary_browser(display_terms)
         return
 
+    if st.session_state.get("timing"):
+        st.caption(st.session_state.timing)
     render_results(result, raw_terms, cv_index)
     render_clarification_ui(result, api_key, cv_index, cv_meta)
 
 
 if __name__ == "__main__":
-    main()
+    main()streamlit run streamlit/app.py --server.enableCORS false --server.enableXsrfProtection false
